@@ -1,14 +1,20 @@
 name: release
 # Release CI for the Shaft Analyser, run here (a public repository: GitHub's Windows, Linux and macOS runners are free)
 # on the private source repository's main branch. tools/release.sh starts it the moment main is pushed; a schedule
-# (every 5 minutes, which GitHub often runs hours late) is the fallback. It looks for a commit on main that has no release
-# yet; then, side by side: the unit tests; the build, then on clean Windows, Linux and macOS the one-line install
+# (every 5 minutes, which GitHub often runs hours late) is the fallback. It looks for a commit on main whose code has no
+# release yet; then, side by side: the unit tests; the build, then on clean Windows, Linux and macOS the one-line install
 # (migrating a planted earlier install), self-check against ground truth, doctor and serve test, and a copy of the
 # previous release updating itself to this build (served on the runner the way github.com serves a release). Only when
 # every one of those passed is the release published here, where installed copies pick it up on their own; then the
 # release is checked as github.com serves it. A failure opens an issue in the source repository and publishes nothing.
-# dry_run: every check, then nothing published (no release, no tag, no issue). source_ref (only with dry_run): rehearse
-# the whole pipeline on that branch or commit of the source repository instead of main; a real release is always main.
+# prerelease: the same checks, then the build is published as a pre-release, never the latest release. Installed copies
+# stay where they are (they follow …/releases/latest, the newest release that is neither a draft nor a pre-release); it
+# is installed by name. source_ref picks its code (a branch or commit; default main). When main later holds that same
+# code (the same commit, or a merge that changes no file), the next release, by release.sh or by the schedule, promotes
+# the pre-release to the latest release: the same tag and files, nothing rebuilt. The rules (versions, the same code,
+# promotion) are .github/release/decide.py's, tested by .github/release/test_release.py.
+# dry_run: every check, then nothing published (no release, no tag, no issue); the last job says what it would have
+# published. source_ref with dry_run: rehearse the whole pipeline on that branch or commit of the source repository.
 # The checks: unit tests (backend pytest, launcher go vet + go test) on Windows, Linux and macOS; verify and update-e2e
 # below; and the client-machine scenarios of scenarios.yml (held folders, a running app, one app per install, a broken
 # next version, odd profile paths, offline / no desktop / read-only / full disk), all side by side after the build.
@@ -26,11 +32,15 @@ on:
         type: boolean
         default: false
       source_ref:
-        description: "Dry run only: source branch or commit to check instead of main (a release is always main)"
+        description: "Pre-release or dry run only: source branch or commit instead of main (a release is always main)"
         type: string
         default: ""
+      prerelease:
+        description: "Publish as a pre-release: installed copies do not update to it; a later release of the same code promotes it"
+        type: boolean
+        default: false
 
-run-name: ${{ inputs.dry_run && format('release (dry run{0})', inputs.source_ref != '' && format(' of {0}', inputs.source_ref) || '') || 'release' }}
+run-name: ${{ inputs.dry_run && format('release (dry run{0}{1})', inputs.prerelease && ' of a pre-release' || '', inputs.source_ref != '' && format(' of {0}', inputs.source_ref) || '') || inputs.prerelease && format('pre-release{0}', inputs.source_ref != '' && format(' of {0}', inputs.source_ref) || '') || 'release' }}
 
 concurrency:
   # one release at a time; a dry run has a group of its own (it never waits for a release, nor holds one up)
@@ -50,30 +60,29 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       go: ${{ steps.d.outputs.go }}
+      action: ${{ steps.d.outputs.action }}
       sha: ${{ steps.d.outputs.sha }}
       version: ${{ steps.d.outputs.version }}
+      prerelease: ${{ steps.d.outputs.prerelease }}
+      promote: ${{ steps.d.outputs.promote }}
+      latest: ${{ steps.d.outputs.latest }}
+      message: ${{ steps.d.outputs.message }}
     steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: .github/release, persist-credentials: false }
+      - name: The release rules pass their own tests
+        run: python3 -I -m unittest discover -s .github/release -p 'test_*.py'
+      # build (a release or a pre-release), promote a pre-release of the same code, or nothing: decide.py's header
       - id: d
         env:
-          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
-          REL_TOKEN: ${{ github.token }}
+          SOURCE_GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          RELEASES_GH_TOKEN: ${{ github.token }}
           SOURCE_REF: ${{ inputs.source_ref }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          FORCE: ${{ inputs.force }}
         run: |
-          ref=main
-          if [ -n "$SOURCE_REF" ]; then
-            [ "$DRY_RUN" = true ] || { echo "::error::source_ref is for dry runs only: a release is always made from main"; exit 1; }
-            ref=$SOURCE_REF
-          fi
-          sha=$(gh api "repos/$SOURCE_REPO/commits/$(printf %s "$ref" | jq -sRr @uri)" -q .sha)
-          [ ${#sha} = 40 ] || { echo "::error::cannot resolve $ref in $SOURCE_REPO"; exit 1; }
-          last=$(GH_TOKEN=$REL_TOKEN gh release view --repo "$RELEASES_REPO" --json body -q .body 2>/dev/null | grep -o 'Commit: [0-9a-f]\{40\}' | cut -d' ' -f2 || true)
-          base=$(gh api "repos/$SOURCE_REPO/contents/VERSION?ref=$sha" -q .content | base64 -d | tr -d '[:space:]')
-          n=$(GH_TOKEN=$REL_TOKEN gh release list --repo "$RELEASES_REPO" --limit 100 --json tagName -q '.[].tagName' | grep "^v$base\." | sed "s/^v$base\.//" | sort -n | tail -1)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "version=v$base.$(( ${n:-0} + 1 ))" >> "$GITHUB_OUTPUT"
-          # a source_ref rehearsal always runs, also on a commit already released (else every job skips and it looks green)
-          if [ "$sha" != "$last" ] || [ "${{ inputs.force }}" = "true" ] || [ -n "$SOURCE_REF" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; else echo "go=false" >> "$GITHUB_OUTPUT"; fi
-          echo "$ref $sha · last released $last · next v$base.$(( ${n:-0} + 1 ))"
+          python3 -I .github/release/decide.py --ref "$SOURCE_REF" --prerelease "$PRERELEASE" --force "$FORCE" \
+            --dry-run "$DRY_RUN" --output "$GITHUB_OUTPUT"
 
   test:
     # on each OS the release runs on: a Windows-only failure blocks the release too
@@ -344,7 +353,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          prev=$(gh release list --repo "$RELEASES_REPO" --limit 5 --json tagName -q '.[].tagName' | { grep -v "^${{ needs.build.outputs.version }}$" || true; } | head -1)
+          # what installed copies run: the newest release that is neither a draft nor a pre-release
+          prev=$(gh release list --repo "$RELEASES_REPO" --exclude-drafts --exclude-pre-releases --limit 10 --json tagName -q '.[].tagName' | { grep -v "^${{ needs.build.outputs.version }}$" || true; } | head -1)
           echo "tag=$prev" >> "$GITHUB_OUTPUT"
           echo "previous release: ${prev:-none}"
       - name: Serve this build as the newest release (127.0.0.1:8012)
@@ -430,15 +440,19 @@ jobs:
       version: ${{ needs.build.outputs.version }}
 
   publish:
-    # only after every check above passed; a dry run stops before anything is published
+    # only after every check above passed; a dry run stops before anything is published and says what it would have
     needs: [decide, test, build, verify, update-e2e, scenarios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      PRERELEASE: ${{ needs.decide.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         if: ${{ !inputs.dry_run }}
         with: { repository: "${{ env.SOURCE_REPO }}", ref: "${{ needs.decide.outputs.sha }}", token: "${{ secrets.SOURCE_TOKEN }}" }
+      - uses: actions/checkout@v4
+        with: { path: ci, sparse-checkout: .github/release, persist-credentials: false }
       - uses: actions/download-artifact@v4
         with: { pattern: release-*, path: dist, merge-multiple: true }
       - uses: actions/download-artifact@v4
@@ -450,34 +464,8 @@ jobs:
           diff <(awk '{print $2}' checksums.txt | sort) <(for f in *; do [ "$f" = checksums.txt ] || echo "$f"; done | sort)
       - name: Release notes
         run: |
-          V=${{ needs.build.outputs.version }}
-          {
-            echo "Shaft Analyser $V — passed every check before release."
-            echo
-            echo "| Platform | Self-check on the synthetic shaft | Four classes wrong |"
-            echo "|---|---|---|"
-            for d in scores/score-*; do
-              p=${d#scores/score-}
-              python3 - "$d/score.json" "$p" <<'EOF'
-          import json, sys
-          s = json.load(open(sys.argv[1]))
-          checks = [v for v in s.values() if isinstance(v, dict) and "pass" in v]
-          ok = sum(1 for c in checks if c["pass"])
-          w = next((v.get("wrong_pct") for k, v in s.items() if "four classes" in k), None)
-          print(f"| {sys.argv[2]} | {ok}/{len(checks)} criteria passed | {w} % |")
-          EOF
-            done
-            echo
-            echo "Install or upgrade with one command:"
-            echo
-            echo '- macOS / Linux: `curl -fsSL https://github.com/Saif0089/shaft-analyser-releases/releases/latest/download/install.sh | sh`'
-            echo '- Windows PowerShell: `irm https://github.com/Saif0089/shaft-analyser-releases/releases/latest/download/install.ps1 | iex`'
-            echo '- Windows cmd: `powershell -NoProfile -c "irm https://github.com/Saif0089/shaft-analyser-releases/releases/latest/download/install.ps1 | iex"`'
-            echo
-            echo "Installed copies update themselves to this version (verified against checksums.txt)."
-            echo
-            echo "Commit: ${{ needs.decide.outputs.sha }}"
-          } > notes.md
+          pre=(); [ "$PRERELEASE" = true ] && pre=(--prerelease)
+          python3 -I ci/.github/release/notes.py make "${{ needs.build.outputs.version }}" "${{ needs.decide.outputs.sha }}" scores "${pre[@]}" > notes.md
           cat notes.md
       - name: Publish
         if: ${{ !inputs.dry_run }}
@@ -486,7 +474,9 @@ jobs:
         run: |
           [ "$DRY_RUN" = false ] || { echo "dry run: nothing is published"; exit 1; }
           V=${{ needs.build.outputs.version }}
-          gh release create "$V" --repo "$RELEASES_REPO" --title "Shaft Analyser $V" --notes-file notes.md dist/*
+          # a pre-release is never the latest release: installed copies and the one-line installers do not see it
+          pre=(); [ "$PRERELEASE" = true ] && pre=(--prerelease --latest=false)
+          gh release create "$V" --repo "$RELEASES_REPO" --title "Shaft Analyser $V" --notes-file notes.md "${pre[@]}" dist/*
       - name: Tag the source
         if: ${{ !inputs.dry_run }}
         run: |
@@ -494,14 +484,18 @@ jobs:
           git tag "${{ needs.build.outputs.version }}" && git push origin "${{ needs.build.outputs.version }}" || echo "tag not pushed"
       - name: Dry run — nothing published
         if: ${{ inputs.dry_run }}
+        env:
+          MESSAGE: ${{ needs.decide.outputs.message }}
         run: |
           echo "Every check passed. Not published (dry run): ${{ needs.build.outputs.version }} of ${{ needs.decide.outputs.sha }}, with:"
           ls -l dist
+          echo "$MESSAGE"
 
   published:
-    # The release as github.com now serves it to installed copies and the one-line installers: …/latest points at it and
-    # every file downloads intact (the same checksums.txt as the build checked above).
-    needs: [build, publish]
+    # The release as github.com now serves it: a release is what …/latest points at, and the one-line installers get its
+    # install scripts; a pre-release leaves …/latest where it was. Every file downloads intact (the same checksums.txt
+    # as the build checked above).
+    needs: [decide, build, publish]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -509,27 +503,96 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: release-common, path: built }
       - name: Download the published release from github.com and check it
+        env:
+          PRERELEASE: ${{ needs.decide.outputs.prerelease }}
+          WAS: ${{ needs.decide.outputs.latest }}
         run: |
           N=${{ needs.build.outputs.version }}; R="https://github.com/$RELEASES_REPO/releases"
-          for i in $(seq 36); do
-            loc=$(curl -sS -o /dev/null -w '%{redirect_url}' -I "$R/latest" || true)
-            case "$loc" in */tag/"$N") break;; esac
-            sleep 5
-          done
-          echo "$R/latest -> $loc"
-          case "$loc" in */tag/"$N") ;; *) echo "…/latest does not point at $N"; exit 1;; esac
           get() { curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$2" "$1"; }
           mkdir pub && cd pub
+          if [ "$PRERELEASE" = true ]; then
+            for i in $(seq 36); do get "$R/download/$N/checksums.txt" checksums.txt 2> /dev/null && break; sleep 5; done
+            loc=$(curl -sS -o /dev/null -w '%{redirect_url}' -I "$R/latest" || true)
+            echo "$R/latest -> ${loc:-nothing} (pre-release $N; the latest release was ${WAS:-none})"
+            case "$loc" in */tag/"$N") echo "…/latest points at the pre-release $N"; exit 1;; esac
+            [ -z "$WAS" ] || case "$loc" in */tag/"$WAS") ;; *) echo "…/latest moved from $WAS"; exit 1;; esac
+          else
+            for i in $(seq 36); do
+              loc=$(curl -sS -o /dev/null -w '%{redirect_url}' -I "$R/latest" || true)
+              case "$loc" in */tag/"$N") break;; esac
+              sleep 5
+            done
+            echo "$R/latest -> $loc"
+            case "$loc" in */tag/"$N") ;; *) echo "…/latest does not point at $N"; exit 1;; esac
+          fi
           get "$R/download/$N/checksums.txt" checksums.txt
           cmp checksums.txt ../built/checksums.txt
           while read -r _ f; do get "$R/download/$N/$f" "$f"; done < checksums.txt
           sha256sum --strict -c checksums.txt
+          [ "$PRERELEASE" = true ] && exit 0
           for f in install.sh install.ps1; do get "$R/latest/download/$f" "latest-$f"; cmp "latest-$f" "$f"; done
 
+  promote:
+    # A release of a pre-release's code (decide.py): that pre-release becomes the latest release, the same tag and the
+    # same files, nothing rebuilt; installed copies then update to it as to any release. Its notes lose the pre-release
+    # paragraph and get the one-command install. A dry run checks the files and the notes and changes nothing.
+    needs: decide
+    if: needs.decide.outputs.action == 'promote'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      T: ${{ needs.decide.outputs.promote }}
+      WAS: ${{ needs.decide.outputs.latest }}
+      MESSAGE: ${{ needs.decide.outputs.message }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: .github/release, persist-credentials: false }
+      - name: The pre-release, as github.com serves it, is complete (every file matching its checksums.txt)
+        run: |
+          [ "$(gh release view "$T" --repo "$RELEASES_REPO" --json isPrerelease,isDraft -q '"\(.isPrerelease) \(.isDraft)"')" = "true false" ] \
+            || { echo "$T is no longer a published pre-release"; exit 1; }
+          R="https://github.com/$RELEASES_REPO/releases"
+          get() { curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$2" "$1"; }
+          mkdir pub && cd pub
+          get "$R/download/$T/checksums.txt" checksums.txt
+          while read -r _ f; do get "$R/download/$T/$f" "$f"; done < checksums.txt
+          sha256sum --strict -c checksums.txt
+          grep -q "ShaftAnalyser-$T-windows-x64.zip" checksums.txt || { echo "$T has no Windows package"; exit 1; }
+      - name: Its notes as the latest release's
+        run: |
+          gh release view "$T" --repo "$RELEASES_REPO" --json body -q .body > old.md
+          python3 -I .github/release/notes.py promote "$T" < old.md > notes.md
+          cat notes.md
+      - name: Promote
+        if: ${{ !inputs.dry_run }}
+        run: |
+          [ "$DRY_RUN" = false ] || { echo "dry run: nothing is promoted"; exit 1; }
+          gh release edit "$T" --repo "$RELEASES_REPO" --prerelease=false --latest --notes-file notes.md
+      - name: The promoted release as github.com serves it
+        if: ${{ !inputs.dry_run }}
+        run: |
+          R="https://github.com/$RELEASES_REPO/releases"
+          for i in $(seq 36); do
+            loc=$(curl -sS -o /dev/null -w '%{redirect_url}' -I "$R/latest" || true)
+            case "$loc" in */tag/"$T") break;; esac
+            sleep 5
+          done
+          echo "$R/latest -> $loc (was ${WAS:-none})"
+          case "$loc" in */tag/"$T") ;; *) echo "…/latest does not point at $T"; exit 1;; esac
+          cd pub
+          for f in install.sh install.ps1; do curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "latest-$f" "$R/latest/download/$f"; cmp "latest-$f" "$f"; done
+      - name: Dry run — nothing promoted
+        if: ${{ inputs.dry_run }}
+        run: echo "$MESSAGE"
+
   report-failure:
-    needs: [decide, test, build, verify, update-e2e, scenarios, publish, published]
-    # not for a dry run, nor for source_ref without one (refused by decide: the operator's slip, not a blocked release)
-    if: failure() && !inputs.dry_run && inputs.source_ref == ''
+    needs: [decide, test, build, verify, update-e2e, scenarios, publish, published, promote]
+    # not for a dry run, nor for source_ref outside a pre-release (refused by decide: the operator's slip, not a blocked
+    # release)
+    if: failure() && !inputs.dry_run && (inputs.source_ref == '' || inputs.prerelease)
     runs-on: ubuntu-latest
     permissions:
       contents: read
