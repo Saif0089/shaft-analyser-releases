@@ -76,6 +76,18 @@ class PreReleases(unittest.TestCase):
         d = run(state(B, TB), prerelease=True, dry_run=True, force=True, ref_given=True)
         self.assertEqual(d.message, "would publish v0.3.17 as a pre-release; latest stays v0.3.16")
 
+    def test_a_rehearsal_of_code_already_pre_released_says_the_real_run_would_not_build(self):
+        d = run(state(B, TB, pre()), prerelease=True, dry_run=True, ref_given=True)
+        self.assertEqual((d.action, d.version), ("build", "v0.3.18"))
+        self.assertEqual(d.message, "would publish v0.3.18 as a pre-release; latest stays v0.3.16 (but a real run would "
+                                    f"not build: {B} is already pre-release v0.3.17)")
+        # asked to force, the rehearsal is what the real run does: no note
+        d = run(state(B, TB, pre()), prerelease=True, dry_run=True, force=True, ref_given=True)
+        self.assertEqual(d.message, "would publish v0.3.18 as a pre-release; latest stays v0.3.16")
+        # new code: the rehearsal is the real run
+        self.assertEqual(run(state(C, TC, pre()), prerelease=True, dry_run=True, ref_given=True).message,
+                         "would publish v0.3.18 as a pre-release; latest stays v0.3.16")
+
     def test_the_same_code_is_not_pre_released_twice(self):
         d = run(state(B, TB, pre()), prerelease=True, ref_given=True)
         self.assertEqual((d.action, d.version), ("none", "v0.3.17"))

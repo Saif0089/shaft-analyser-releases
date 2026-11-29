@@ -91,8 +91,15 @@ def next_version(base: str, taken: list[str]) -> str:
 def decide(st: State, *, prerelease: bool, force: bool, dry_run: bool, ref_given: bool) -> Decision:
     if ref_given and not (dry_run or prerelease):
         raise SystemExit("decide: a branch or commit other than main is for dry runs and pre-releases only")
-    if ref_given and dry_run:
-        force = True   # a rehearsal of that code always runs
+    if ref_given and dry_run and not force:
+        # a rehearsal of that code always runs; when a real pre-release of it would not build, the message says so, so
+        # the version the rehearsal names is never taken for the one the real run would publish
+        d = decide(st, prerelease=prerelease, force=True, dry_run=True, ref_given=True)
+        if prerelease:
+            real = decide(st, prerelease=True, force=False, dry_run=False, ref_given=True)
+            if real.action != "build":
+                d.message += f" (but a real run would not build: {real.message})"
+        return d
     by_tag = {r.tag: r for r in st.releases}
     latest = by_tag.get(st.latest)
 

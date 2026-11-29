@@ -1,9 +1,14 @@
 name: windows-launcher-check
 # Manual: the launcher's Go tests on a Windows runner at a given ref of the source repository (updates, file locks).
+# With `named` (two full releases, older first, e.g. "v0.3.15 v0.3.16"), also the install of a named version on a clean
+# runner, as a pre-release is installed: the one-line PowerShell command with SHAFT_VERSION, for the older one; then the
+# ref's own install.ps1 (what the next release publishes) upgrading it in place to the newer one by name, the workspace
+# kept. It installs on the runner only.
 on:
   workflow_dispatch:
     inputs:
       ref: { description: "source ref", default: "main" }
+      named: { description: "named-version install: two full releases, older first (empty: not run)", default: "" }
 env:
   SOURCE_REPO: Saif0089/delta_scan_shaft_analyser
 jobs:
@@ -17,3 +22,55 @@ jobs:
       - name: Launcher tests on Windows
         working-directory: launcher
         run: go test -v ./...
+
+  named-install:
+    if: ${{ inputs.named != '' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      NAMED: ${{ inputs.named }}
+      SHAFT_NO_START: "1"      # a runner has no one to open the app for
+      SHAFT_AUTO_UPDATE: "0"   # the copy must stay on the version it was given while it is checked
+      SHAFT_NOTIFY: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.SOURCE_REPO }}", ref: "${{ inputs.ref }}", token: "${{ secrets.SOURCE_TOKEN }}", path: source }
+      - name: The two versions, the older one not the latest release (else a named install could not be told from the plain one)
+        shell: bash
+        run: |
+          read -r OLD NEW REST <<< "$NAMED"
+          for v in "$OLD" "$NEW"; do [[ $v =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "named needs two versions, older first: '$NAMED'"; exit 1; }; done
+          [ -z "$REST" ] || { echo "named needs two versions, older first: '$NAMED'"; exit 1; }
+          loc=$(curl -sS -o /dev/null -w '%{redirect_url}' -I https://github.com/Saif0089/shaft-analyser-releases/releases/latest)
+          echo "releases/latest -> $loc"
+          case "$loc" in */tag/"$OLD") echo "$OLD is the latest release: pick an older one"; exit 1;; esac
+          printf 'OLD=%s\nNEW=%s\n' "$OLD" "$NEW" >> "$GITHUB_ENV"
+      - name: The one-line install of a named version (the owner's how-to line, with that version)
+        shell: powershell
+        run: |
+          $line = '$env:SHAFT_VERSION="{0}"; irm https://github.com/Saif0089/shaft-analyser-releases/releases/download/{0}/install.ps1 | iex' -f $env:OLD
+          Write-Host "> $line"
+          Invoke-Expression $line
+      - name: It is that version, not the latest release
+        shell: powershell
+        run: |
+          $sa = Join-Path $env:USERPROFILE "ShaftAnalyser\shaft-analyser.exe"
+          $out = (& $sa version) | Out-String
+          Write-Host $out
+          if ($out -notmatch "$([regex]::Escape($env:OLD))\b") { throw "installed by name $env:OLD, but: $out" }
+          New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE "ShaftAnalyser\workspace\shafts\kept-shaft") | Out-Null
+          '{"id":"kept-shaft","name":"Kept shaft"}' | Out-File -Encoding ascii (Join-Path $env:USERPROFILE "ShaftAnalyser\workspace\shafts\kept-shaft\shaft.json")
+      - name: The ref's own install.ps1 upgrades it in place to the newer version by name
+        shell: powershell
+        run: |
+          $env:SHAFT_VERSION = $env:NEW
+          Get-Content -Raw -Encoding UTF8 source\packaging\install.ps1 | Invoke-Expression
+      - name: It is the newer version, the workspace kept
+        shell: powershell
+        run: |
+          $sa = Join-Path $env:USERPROFILE "ShaftAnalyser\shaft-analyser.exe"
+          $out = (& $sa version) | Out-String
+          Write-Host $out
+          if ($out -notmatch "$([regex]::Escape($env:NEW))\b") { throw "upgraded by name to $env:NEW, but: $out" }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE "ShaftAnalyser\workspace\shafts\kept-shaft\shaft.json"))) { throw "the workspace was not kept" }
+          Write-Host "named install of $env:OLD, then $env:NEW in place: ok"
