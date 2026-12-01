@@ -403,6 +403,14 @@ while True:
     printf '%s' "$msg" | grep -qi "doctor" || fail "offline, the banner does not name the doctor: $msg"
     ! printf '%s' "$msg" | grep -qiE 'proxyconnect|dial tcp|Head "|127\.0\.0\.1|EOF|connection' || fail "offline, the banner shows the raw error: $msg"
     [ "$n" = 1 ] || fail "offline, the window said the failing check $n times, not once"
+  elif [ "$st" = unchecked ]; then
+    # since v0.3.18's fix: a check that keeps failing is a quiet note, not an error (an offline computer is normal);
+    # plain words and once, naming the doctor, never the error Go gave
+    case "$msg" in *"Not checked for updates since"*) ;; *) fail "offline, status.json says unchecked without saying since when: $msg";; esac
+    printf '%s' "$msg" | grep -qi "doctor" || fail "offline, the note does not name the doctor: $msg"
+    ! printf '%s' "$msg" | grep -qiE 'proxyconnect|dial tcp|Head "|127\.0\.0\.1|EOF|connection' || fail "offline, the note shows the raw error: $msg"
+    n=$(grep -c "Not checked for updates since" "$LOGS/offline.log" || true)
+    [ "$n" = 1 ] || fail "offline, the window said the failing check $n times, not once"
   fi
   probe version "$port" > /dev/null || fail "the app stopped answering"
   ok "offline: serves $N on $port; $(wc -l < "$LOGS/proxy.log" | tr -d ' ') update checks refused by the proxy, status '${st:-none}'${msg:+: $msg}"
