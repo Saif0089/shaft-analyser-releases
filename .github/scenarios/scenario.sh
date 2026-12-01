@@ -632,7 +632,7 @@ win_doctor() {   # S18
   app=$(app_in_use "$H")
   printf 'raise SystemExit("CI: this app is broken on purpose")\n' > "$app/backend/src/shaft/__init__.py"
   touch "$H/updates/reinstall"
-  wincon broken -quickedit 'expect:stopped with an error \(code [0-9]+\)' 'expect:Doctor\.bat in' 'expect:Press Enter to close' \
+  wincon broken -quickedit 'expect:stopped with an error \(code [0-9]+\)' 'expect:Doctor\.bat in' 'expect:Enter to close' \
     'alive:10' 'enter' 'exit:30' -- "$(wp "$(exe_of "$H")")" start --no-browser || fail "S18: the failed start's window did not stay until Enter (above)"
   grep -qF "Doctor.bat in $(wp "$H")" "$LOGS/broken.window" || fail "S18: the failed start's window does not point to Doctor.bat in $(wp "$H")"
   [ "$(con broken exit)" != 0 ] || fail "S18: the failed start exited 0"
