@@ -114,27 +114,32 @@ elif cmd == "listen":
     http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), H).serve_forever()
 elif cmd == "tree":
     rows = []
-    for line in open(sys.argv[2], encoding="utf-8-sig", errors="replace"):
-        f = line.rstrip("\r\n").split("\t")
-        if len(f) >= 3 and f[0].isdigit() and f[1].isdigit():
-            rows.append((int(f[0]), int(f[1]), f[2]))
-    roots = {pid for pid, _, name in rows if name.lower().startswith("shaft-analyser")}
-    under = {}
-    for pid, ppid, name in rows:   # in the order they started: a parent before its children
-        if pid in roots:
+    with open(sys.argv[2], encoding="utf-8-sig", errors="replace") as fh:
+        for line in fh:
+            f = line.rstrip("\r\n").split("\t")
+            if len(f) >= 3 and f[0].isdigit() and f[1].isdigit():
+                rows.append((int(f[0]), int(f[1]), f[2], f[3] if len(f) > 3 else "", f[4] if len(f) > 4 else ""))
+    # in the order they started, each process judged when it starts (Windows reuses process ids: a later process with
+    # the id of an earlier one is a process of its own, and an earlier one is never taken for the later one's)
+    under, roots = {}, set()
+    own = ("uv.exe", "python.exe", "pythonw.exe", "conhost.exe", "taskkill.exe", "shaft.exe")
+    flagged = ("powershell.exe", "pwsh.exe", "rundll32.exe", "wscript.exe", "cscript.exe", "mshta.exe")
+    for pid, ppid, name, pname, cmdline in rows:
+        roots.discard(pid)
+        under.pop(pid, None)
+        if name.lower().startswith("shaft-analyser"):
+            roots.add(pid)
             under[pid] = pid
+            print("root", pid, ppid, name)
         elif ppid in under:
             under[pid] = under[ppid]
-    own = ("uv.exe", "python.exe", "pythonw.exe", "conhost.exe", "taskkill.exe", "shaft.exe")
-    for pid, ppid, name in rows:
-        if pid in roots:
-            print("root", pid, ppid, name)
-        elif pid in under:
             print("child", pid, ppid, name, "launcher=%d" % under[pid])
             if ppid in roots and name.lower() not in own:
                 print("opened", pid, ppid, name)
         else:
             print("other", pid, ppid, name)
+            if name.lower() in flagged:   # not a launcher's: who started it, and how
+                print("note %d started by %d (%s), not by a launcher: %s" % (pid, ppid, pname or "?", cmdline or "(gone before it was read)"))
 elif cmd == "reg":
     import winreg
     kinds = {winreg.REG_SZ: "String", winreg.REG_EXPAND_SZ: "ExpandString"}

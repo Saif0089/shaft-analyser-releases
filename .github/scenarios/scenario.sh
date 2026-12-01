@@ -21,7 +21,8 @@
 #                        HOME): one-liner (default folder), version, doctor, self-check (not on macOS: verify runs it),
 #                        serve, uninstall (workspace kept; program, shortcuts, PATH entry, link gone).
 #   offline              After the install, started with every proxy variable pointing at a proxy that refuses all:
-#                        the app serves, the update check went to the proxy and failed quietly (no error status).
+#                        the app serves, the update check went to the proxy and failed; checks failing three times in
+#                        a row are said once, in plain words (could not reach GitHub, run the doctor), no raw error.
 #                        macOS also: the install's files (all but the launcher) carry the download quarantine
 #                        first; start clears it (S15). Linux also: started with no xdg-open, notify-send or DISPLAY,
 #                        browser and notifications on: serves, prints the URL (S16); a read-only install folder and a
@@ -393,10 +394,18 @@ while True:
   sleep 30
   alive "$a" || fail "the launcher exited while offline"
   [ -s "$LOGS/proxy.log" ] || fail "the update check never went to the proxy (the scenario would prove nothing)"
-  local st; st=$(field "$H/updates/status.json" state)
-  [ "$st" != error ] || fail "offline, status.json says error: $(field "$H/updates/status.json" message)"
+  local st msg n; st=$(field "$H/updates/status.json" state); msg=$(field "$H/updates/status.json" message)
+  n=$(grep -c "could not reach GitHub" "$LOGS/offline.log" || true)
+  if [ "$st" = error ]; then
+    # checks failing three times in a row are said (since v0.3.18: an update that can never arrive is not silent), in
+    # plain words and once: what is wrong and the doctor, not the error Go gave (that goes to the window's next line)
+    case "$msg" in *"could not reach GitHub to look for updates since"*) ;; *) fail "offline, status.json says error, not that the check could not reach GitHub: $msg";; esac
+    printf '%s' "$msg" | grep -qi "doctor" || fail "offline, the banner does not name the doctor: $msg"
+    ! printf '%s' "$msg" | grep -qiE 'proxyconnect|dial tcp|Head "|127\.0\.0\.1|EOF|connection' || fail "offline, the banner shows the raw error: $msg"
+    [ "$n" = 1 ] || fail "offline, the window said the failing check $n times, not once"
+  fi
   probe version "$port" > /dev/null || fail "the app stopped answering"
-  ok "offline: serves $N on $port; $(wc -l < "$LOGS/proxy.log" | tr -d ' ') update checks refused by the proxy, status '${st:-none}'"
+  ok "offline: serves $N on $port; $(wc -l < "$LOGS/proxy.log" | tr -d ' ') update checks refused by the proxy, status '${st:-none}'${msg:+: $msg}"
   [ "$RUNNER_OS" = macOS ] && quarantine_cleared "$H"
   kill_tree "$a"; sleep 2
   [ "$RUNNER_OS" = Linux ] || return 0
@@ -548,7 +557,9 @@ win_uninstall() {   # S17
   [ "$rc" = 0 ] || fail "S17: uninstall exited $rc"
   grep -q '^root ' "$LOGS/uninstall.tree" || fail "the process-start trace did not see the uninstall start (it would prove nothing)"
   no_script_host uninstall
-  ok "S17: the uninstall started no PowerShell, pwsh, rundll32 or script host (Win32_ProcessStartTrace; it started: $(grep -E '^(child|opened) ' "$LOGS/uninstall.tree" | awk '{print $4}' | sort -u | tr '\n' ' '))"
+  local started; started=$(grep -E '^child ' "$LOGS/uninstall.tree" | awk '{print $4}' | sort -u | tr '\n' ' ')
+  ok "S17: the uninstall started no PowerShell, pwsh, rundll32 or script host (Win32_ProcessStartTrace); it started: ${started:-nothing}"
+  grep '^note ' "$LOGS/uninstall.tree" | sed 's/^/S17: meanwhile, by another program: /' || true
   last=$(grep -v '^[[:space:]]*$' "$LOGS/uninstall.log" | tail -1 | tr -d '\r')
   line="Shaft Analyser is removed. Delete the folder $(wp "$H") to finish (your workspace with its shafts is in it: keep it if you want them)."
   [ "$last" = "$line" ] || fail "S17: the closing line is '$last', not '$line'"
