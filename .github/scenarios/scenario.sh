@@ -21,7 +21,8 @@
 #                        HOME): one-liner (default folder), version, doctor, self-check (not on macOS: verify runs it),
 #                        serve, uninstall (workspace kept; program, shortcuts, PATH entry, link gone).
 #   offline              After the install, started with every proxy variable pointing at a proxy that refuses all:
-#                        the app serves, the update check went to the proxy and failed quietly (no error status).
+#                        the app serves, the update check went to the proxy and failed; checks failing three times in
+#                        a row are said once, in plain words (could not reach GitHub, run the doctor), no raw error.
 #                        macOS also: the install's files (all but the launcher) carry the download quarantine
 #                        first; start clears it (S15). Linux also: started with no xdg-open, notify-send or DISPLAY,
 #                        browser and notifications on: serves, prints the URL (S16); a read-only install folder and a
@@ -31,6 +32,33 @@
 #                        skip.txt and the error status name v9.9.9, it is not installed a second time.
 #                        Also the bad downloads: truncated, a flipped byte, a proxy's HTML page, for the one-liner
 #                        and for `shaft-analyser update`: each refused, the install untouched.
+# Windows, what a person sees of the launcher (the proofs v0.3.18's sweep owed). A window is a console of its own, as
+# the desktop shortcut opens one (wincon.go: it reads the window's text and its input mode, and types Enter); what a
+# command starts is traced with Win32_ProcessStartTrace (trace.ps1). Each step's line names its S number.
+#   win-uninstall        S17. The install's desktop kept by OneDrive; the user PATH a REG_EXPAND_SZ with %VARS%, this
+#                        install in it also as %USERPROFILE%\ShaftAnalyser\. `uninstall`: exit 0, no PowerShell, pwsh,
+#                        rundll32 or script host started, the closing line asked for, shaft-analyser.exe stays, the app,
+#                        .tools and both shortcuts gone, the workspace kept, the PATH entry gone with the value's kind
+#                        and every other entry as written, an Explorer window at the folder.
+#   win-doctor           S18. .tools\venv\Scripts\python.exe renamed: `doctor` and Doctor.bat say FAIL for the app's
+#                        Python and exit non-zero; a start then (said). An app that stops at once with an error: the
+#                        window says its code, points to Doctor.bat and stays until Enter, with QuickEdit off meanwhile
+#                        and given back after.
+#   win-install-log      S19. install.ps1 with its release address on a dead port: it fails, names its log file in
+#                        %TEMP%, which holds the failure. A desktop it may not write to: it installs and says it could not
+#                        add the shortcuts.
+#   win-already-running  S20, S22. An app of the install left running on a port a launch does not look on, its launcher
+#                        gone: a start's app refuses (code 3); the window says where the running one is, opens it, stays
+#                        until Enter (QuickEdit off meanwhile, back after) and exits 3. A second start while the app runs:
+#                        says where it is, opens it, closes by itself after 10 s, exit 0. The page opened through the
+#                        shell: a browser started by the launcher itself, no rundll32 (S22).
+#   win-starting         S21, S22. A second start during the first one's preparation, and again while its app starts:
+#                        "starting in another window", the window stays 10 s and closes by itself, exit 0. The first
+#                        start opens its page through the shell: a browser started by the launcher itself, no rundll32.
+#   win-held-launcher    S23. While an update (to v9.9.9: this build's app and launcher) is installed, the running
+#                        launcher's file is held open by another program: the window says the new launcher could not be
+#                        put in place and this one keeps running; v9.9.9 serves, started by it. A start during the
+#                        update's first start says that version is still starting after its update, and closes by itself.
 SCENARIO=$1
 . "$(dirname "$0")/lib.sh"
 say "scenario $SCENARIO on $RUNNER_OS: this build $N${PREV:+, previous release $PREV}"
@@ -78,6 +106,95 @@ holders_alive() {
   ok "${#HOLDERS[@]} holders running in $1"
 }
 HOLDERS=(); OPENED=()
+
+# ---- Windows: a window as the desktop shortcut opens one; what a command starts --------------------------------------
+# wincon <name> [wincon.go's options and steps] -- <program> [args]: the program in a console window of its own, watched
+# as a person watches it (wincon.go's header): its report in $LOGS/<name>.con, the window's text in $LOGS/<name>.window.
+# Built from wincon.go by wincon_build (at a scenario's start: a window watched at a given moment must not wait for a
+# build). Its arguments are passed as they are (Windows paths: wp).
+WINCON=""
+wincon_build() {
+  [ -z "$WINCON" ] || return 0
+  WINCON="$T/wincon.exe"
+  go build -o "$(wp "$WINCON")" "$(wp "$HERE/wincon.go")" > "$LOGS/wincon-build.log" 2>&1 \
+    || fail "the console helper wincon.go did not build: $(cat "$LOGS/wincon-build.log")"
+}
+wincon() {
+  local name=$1 rc=0; shift
+  wincon_build
+  MSYS2_ARG_CONV_EXCL='*' "$WINCON" -out "$(wp "$LOGS/$name.window")" "$@" > "$LOGS/$name.con" 2>&1 || rc=$?
+  sed "s/^/    $name| /" "$LOGS/$name.con"
+  return $rc
+}
+con() { sed -n "s/^$2=//p" "$LOGS/$1.con" | tail -1 | tr -d '\r'; }   # con <name> <key>: a value wincon printed
+# trace_on <name>: every process started on this computer from now (trace.ps1: Win32_ProcessStartTrace, the kernel's
+# process-start events; the runners run as administrator) until trace_off <name>, which writes what the launchers
+# started to $LOGS/<name>.tree (probe.py tree) and prints it. A control (cmd.exe) is started as soon as the trace is on:
+# a trace that did not see it proves nothing.
+trace_on() {
+  local n=$1 i
+  rm -f "$T/$n.ready" "$T/$n.stop"
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$(wp "$HERE/trace.ps1")" "$(wp "$LOGS/$n.procs")" "$(wp "$T/$n.ready")" \
+    "$(wp "$T/$n.stop")" > "$LOGS/$n.trace" 2>&1 &
+  TRACER=$!; SA_PIDS+=($!)
+  for i in $(seq 300); do [ -f "$T/$n.ready" ] && break; alive "$TRACER" || break; sleep 0.2; done
+  [ -f "$T/$n.ready" ] || fail "the process-start trace (Win32_ProcessStartTrace) did not start: $(cat "$LOGS/$n.trace")"
+  cmd //c "exit 0"
+  say "process-start trace on ($n): Win32_ProcessStartTrace"
+}
+trace_off() {
+  local n=$1
+  touch "$T/$n.stop"
+  wait_exit "$TRACER" 60
+  [ "$RC" = 0 ] || fail "the process-start trace did not end (exit $RC): $(cat "$LOGS/$n.trace")"
+  probe tree "$(wp "$LOGS/$n.procs")" | tr -d '\r' > "$LOGS/$n.tree" || fail "the process-start trace could not be read"
+  sed "s/^/    trace $n| /" "$LOGS/$n.tree"
+  grep -qi '^other .* cmd\.exe$' "$LOGS/$n.tree" || fail "the process-start trace did not see its control (cmd.exe): it would prove nothing"
+}
+# no_script_host <name>: no launcher in that trace started a PowerShell, rundll32 or script host, itself or through
+# what it started
+no_script_host() {
+  local bad; bad=$(grep -iE '^child .* (powershell|pwsh|rundll32|wscript|cscript|mshta)\.exe ' "$LOGS/$1.tree" || true)
+  [ -z "$bad" ] || fail "a launcher started a program security software flags: $(echo "$bad" | tr '\n' ';')"
+}
+# opened_browser <name>: the browser a launcher started itself to open its page (the one the shell chose), else fails
+opened_browser() {
+  local o; o=$(grep -iE '^opened [0-9]+ [0-9]+ (msedge|chrome|firefox|iexplore|brave|opera|launcher)\.exe$' "$LOGS/$1.tree" || true)
+  [ -n "$o" ] || fail "no browser was started by a launcher ($(probe browser | tr -d '\r'); it started: $(grep -E '^(opened|child)' "$LOGS/$1.tree" | tr '\n' ';'))"
+  echo "$o" | head -1
+}
+# kill_install <home>: every process running from that install (an app left running with no launcher)
+kill_install() {
+  SC_HOME="$(wp "$1")" powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -and
+    \$_.ExecutablePath.StartsWith(\$env:SC_HOME + '\\', [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" || true
+  sleep 2
+}
+# wait_line <file> <regex> <seconds>: until a line of that log matches
+wait_line() {
+  local end=$((SECONDS + $3))
+  while [ $SECONDS -lt $end ]; do grep -qE "$2" "$1" 2> /dev/null && return 0; sleep 0.1; done
+  return 1
+}
+# next_release <dir> <tag> [slow]: this build as a later release <tag>: its app zip with app/VERSION <tag> (slow: its
+# app takes 30 s longer to start, as a first start reading every file does), this build's Windows launcher, checksums
+next_release() {
+  mkdir -p "$1"
+  "$PY" -I -c "
+import hashlib, os, shutil, sys, zipfile
+src, dst, tag, slow, exe = sys.argv[1:6]
+with zipfile.ZipFile(src) as zi, zipfile.ZipFile(os.path.join(dst, 'shaft-analyser-app.zip'), 'w', zipfile.ZIP_DEFLATED) as zo:
+    for i in zi.infolist():
+        d = zi.read(i.filename)
+        if i.filename == 'app/VERSION': d = (tag + '\n').encode()
+        if slow and i.filename == 'app/backend/src/shaft/__init__.py': d = b'import time as _t; _t.sleep(30)\n' + d
+        zo.writestr(i, d)
+shutil.copy(exe, dst)
+with open(os.path.join(dst, 'checksums.txt'), 'w') as f:
+    for n in ('shaft-analyser-app.zip', os.path.basename(exe)):
+        f.write(hashlib.sha256(open(os.path.join(dst, n), 'rb').read()).hexdigest() + '  ' + n + '\n')
+" "$(wp "$DIST/shaft-analyser-app.zip")" "$(wp "$1")" "$2" "${3:-}" "$(wp "$DIST/shaft-analyser-windows-amd64.exe")"
+}
 
 # ---- the scenarios -------------------------------------------------------------------------------------------------
 self_update() {   # self-update-holders / self-update-export (Windows)
@@ -236,14 +353,16 @@ profile_paths() {
   probe page "$port" || fail "the app's page is not served"
   kill_tree "$a"; sleep 3
   "$(exe_of "$H")" uninstall | tee "$LOGS/uninstall.log" || fail "uninstall failed"
-  local i; for i in $(seq 30); do [ -e "$(exe_of "$H")" ] || break; sleep 1; done
-  if [ -e "$(exe_of "$H")" ] && $WIN; then   # is it the path? the same self-delete from an ASCII folder, for the record
-    local C=/c/sa-control/ShaftAnalyser; mkdir -p "$C"; cp "$(exe_of "$H")" "$C/"
-    "$C/shaft-analyser.exe" uninstall > /dev/null 2>&1 || true
-    for i in $(seq 15); do [ -e "$C/shaft-analyser.exe" ] || break; sleep 1; done
-    say "control: uninstall from C:\\sa-control\\ShaftAnalyser $([ -e "$C/shaft-analyser.exe" ] && echo 'ALSO left the program' || echo 'removed the program')"
+  if $WIN; then
+    # the running launcher cannot delete its own file, and starts nothing to do it afterwards (a script host started by
+    # an unsigned program is a detection rule of security software): it stays, and its closing line names the folder
+    # to delete (S17 has the rest)
+    [ -e "$(exe_of "$H")" ] || fail "uninstall deleted the running program on Windows"
+    grep -qF "Delete the folder $(wp "$H") to finish" "$LOGS/uninstall.log" || fail "the uninstall's closing line does not name the folder $(wp "$H")"
+  else
+    local i; for i in $(seq 30); do [ -e "$(exe_of "$H")" ] || break; sleep 1; done
+    [ ! -e "$(exe_of "$H")" ] || fail "uninstall left the program $(exe_of "$H")"
   fi
-  [ ! -e "$(exe_of "$H")" ] || fail "uninstall left the program $(exe_of "$H")"
   for d in .tools updates sample_input "app-$N" app app.current; do [ ! -e "$H/$d" ] || fail "uninstall left $d"; done
   shaft_kept "$H"
   if $WIN; then
@@ -275,10 +394,18 @@ while True:
   sleep 30
   alive "$a" || fail "the launcher exited while offline"
   [ -s "$LOGS/proxy.log" ] || fail "the update check never went to the proxy (the scenario would prove nothing)"
-  local st; st=$(field "$H/updates/status.json" state)
-  [ "$st" != error ] || fail "offline, status.json says error: $(field "$H/updates/status.json" message)"
+  local st msg n; st=$(field "$H/updates/status.json" state); msg=$(field "$H/updates/status.json" message)
+  n=$(grep -c "could not reach GitHub" "$LOGS/offline.log" || true)
+  if [ "$st" = error ]; then
+    # checks failing three times in a row are said (since v0.3.18: an update that can never arrive is not silent), in
+    # plain words and once: what is wrong and the doctor, not the error Go gave (that goes to the window's next line)
+    case "$msg" in *"could not reach GitHub to look for updates since"*) ;; *) fail "offline, status.json says error, not that the check could not reach GitHub: $msg";; esac
+    printf '%s' "$msg" | grep -qi "doctor" || fail "offline, the banner does not name the doctor: $msg"
+    ! printf '%s' "$msg" | grep -qiE 'proxyconnect|dial tcp|Head "|127\.0\.0\.1|EOF|connection' || fail "offline, the banner shows the raw error: $msg"
+    [ "$n" = 1 ] || fail "offline, the window said the failing check $n times, not once"
+  fi
   probe version "$port" > /dev/null || fail "the app stopped answering"
-  ok "offline: serves $N on $port; $(wc -l < "$LOGS/proxy.log" | tr -d ' ') update checks refused by the proxy, status '${st:-none}'"
+  ok "offline: serves $N on $port; $(wc -l < "$LOGS/proxy.log" | tr -d ' ') update checks refused by the proxy, status '${st:-none}'${msg:+: $msg}"
   [ "$RUNNER_OS" = macOS ] && quarantine_cleared "$H"
   kill_tree "$a"; sleep 2
   [ "$RUNNER_OS" = Linux ] || return 0
@@ -402,6 +529,261 @@ headless() {   # headless <home>: an installed copy started with browser and not
   kill_tree "$a"
 }
 
+# ---- Windows: the launcher's proofs that v0.3.18's sweep owed (S17-S23) ----------------------------------------------
+win_uninstall() {   # S17
+  local H OD SF='Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' desk0 menu desk want rc=0 last line
+  H="$(up "$USERPROFILE")/ShaftAnalyser"; OD="$(up "$USERPROFILE")/OneDrive/Desktop"
+  serve_this
+  # a desktop kept by OneDrive, not the profile's own Desktop: the installer puts its shortcut there, the uninstall must
+  # find it there
+  desk0=$(probe reg get "$SF" Desktop | tr -d '\r')
+  mkdir -p "$OD"
+  probe reg set "$SF" Desktop ExpandString '%USERPROFILE%\OneDrive\Desktop'
+  ONE_LINER_DEFAULT_HOME=1 one_liner "$H" "$(this_base)" "$LOGS/install-this.log" || fail "this build's one-liner failed"
+  HOMES+=("$H")
+  menu="$(up "$(powershell -NoProfile -Command "[Environment]::GetFolderPath('Programs')" | tr -d '\r')")/Shaft Analyser.lnk"
+  desk="$OD/Shaft Analyser.lnk"
+  [ -f "$desk" ] || fail "the installer did not put its desktop shortcut in the OneDrive desktop $(wp "$OD") (the scenario would prove nothing)"
+  [ -f "$menu" ] || fail "the installer made no Start-menu shortcut $(wp "$menu") (the scenario would prove nothing)"
+  plant_shaft "$H"
+  # the user PATH: a REG_EXPAND_SZ with %VAR% entries of its own, this install as the installer wrote it, and again
+  # written with a %VAR% and a trailing backslash
+  want=$(probe userpath plant "$(wp "$H")" | tr -d '\r') || fail "the user PATH could not be planted"
+  say "user PATH planted (REG_EXPAND_SZ); the uninstall must leave: $want"
+  trace_on uninstall
+  "$(exe_of "$H")" uninstall < /dev/null > "$LOGS/uninstall.log" 2>&1 || rc=$?
+  trace_off uninstall
+  sed 's/^/    uninstall| /' "$LOGS/uninstall.log"
+  [ "$rc" = 0 ] || fail "S17: uninstall exited $rc"
+  grep -q '^root ' "$LOGS/uninstall.tree" || fail "the process-start trace did not see the uninstall start (it would prove nothing)"
+  no_script_host uninstall
+  local started; started=$({ grep -E '^child ' "$LOGS/uninstall.tree" || true; } | awk '{print $4}' | sort -u | tr '\n' ' ')
+  ok "S17: the uninstall started no PowerShell, pwsh, rundll32 or script host (Win32_ProcessStartTrace); it started: ${started:-nothing}"
+  grep '^note ' "$LOGS/uninstall.tree" | sed 's/^/S17: meanwhile, by another program: /' || true
+  last=$({ grep -v '^[[:space:]]*$' "$LOGS/uninstall.log" || true; } | tail -1 | tr -d '\r')
+  line="Shaft Analyser is removed. Delete the folder $(wp "$H") to finish (your workspace with its shafts is in it: keep it if you want them)."
+  [ "$last" = "$line" ] || fail "S17: the closing line is '$last', not '$line'"
+  ok "S17: the closing line: $last"
+  [ -f "$(exe_of "$H")" ] || fail "S17: the uninstall deleted shaft-analyser.exe (it runs then: it must stay, for the person to delete the folder)"
+  for d in .tools updates sample_input "app-$N" app app.current Doctor.bat Self-check.bat README.txt; do [ ! -e "$H/$d" ] || fail "S17: uninstall left $d"; done
+  shaft_kept "$H"
+  ok "S17: shaft-analyser.exe stays; the app, .tools, updates and sample_input are gone; the workspace is kept"
+  [ ! -e "$menu" ] || fail "S17: uninstall left the Start-menu shortcut $(wp "$menu")"
+  [ ! -e "$desk" ] || fail "S17: uninstall left the desktop shortcut in the OneDrive desktop $(wp "$desk")"
+  ok "S17: both shortcuts are gone (Start menu; the OneDrive desktop)"
+  probe userpath check "$want" || fail "S17: the user PATH after the uninstall is not what it held less this install, as a REG_EXPAND_SZ with its %VARS%"
+  ok "S17: the user PATH entry is gone; the value is still a REG_EXPAND_SZ and every other entry is as written, %VARS% kept"
+  if explorer_at "$H"; then ok "S17: an Explorer window shows $(wp "$H")"
+  else fail "S17: no Explorer window shows $(wp "$H") after the uninstall"; fi
+  probe reg set "$SF" Desktop "${desk0%%$'\t'*}" "${desk0#*$'\t'}"
+}
+# explorer_at <folder>: an Explorer window shows that folder (the shell's windows, asked through Shell.Application)
+explorer_at() {
+  local w
+  for _ in $(seq 20); do
+    w=$(powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { try { \$_.Document.Folder.Self.Path } catch { } }" 2> /dev/null | tr -d '\r')
+    printf '%s\n' "$w" | grep -qixF "$(wp "$1")" && return 0
+    sleep 1
+  done
+  say "Explorer windows: ${w:-none}; $(tasklist //FI 'IMAGENAME eq explorer.exe' //NH 2>&1 | tr -d '\r' | grep -v '^$' | head -3 | tr '\n' ' ')"
+  return 1
+}
+
+win_doctor() {   # S18
+  local H="$T/doc/ShaftAnalyser" py rc how app
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
+  py="$H/.tools/venv/Scripts/python.exe"
+  [ -f "$py" ] && [ -f "$H/Doctor.bat" ] || fail "no app Python or no Doctor.bat in $(wp "$H") (the scenario would prove nothing)"
+  mv "$py" "$py.ci-renamed"
+  say "the app's Python renamed: $(wp "$py") -> python.exe.ci-renamed"
+  for how in shaft-analyser.exe Doctor.bat; do
+    rc=0
+    if [ "$how" = Doctor.bat ]; then cmd //c "$(wp "$H/Doctor.bat")" < /dev/null > "$LOGS/doctor-$how.log" 2>&1 || rc=$?
+    else "$(exe_of "$H")" doctor < /dev/null > "$LOGS/doctor-$how.log" 2>&1 || rc=$?; fi
+    sed "s/^/    $how| /" "$LOGS/doctor-$how.log"
+    grep -qF "FAIL ] the app's Python is missing (" "$LOGS/doctor-$how.log" || fail "S18: $how did not say FAIL for the app's Python"
+    ! grep -q "All good" "$LOGS/doctor-$how.log" || fail "S18: $how said All good with the app's Python missing"
+    [ "$rc" != 0 ] || fail "S18: $how exited 0 with the app's Python missing"
+    ok "S18: $how, the app's Python missing: exit $rc, $(grep -F "FAIL ] the app's Python" "$LOGS/doctor-$how.log" | head -1 | sed 's/^ *//')"
+  done
+  # a start with the app's Python missing: the window says why and keeps it until Enter, or the start puts the Python
+  # back (uv makes the environment again) and the app serves
+  wincon nopython 'expect:Shaft Analyser running at http|Doctor\.bat' 'alive:10' 'enter' 'exit?:30' -- \
+    "$(wp "$(exe_of "$H")")" start --no-browser || fail "S18: the start with the app's Python missing (above)"
+  if grep -q 'Shaft Analyser running at http' "$LOGS/nopython.window"; then
+    [ -f "$py" ] || fail "S18: the app serves but its Python is still missing?"
+    ok "S18: a start with the app's Python missing puts it back itself (uv makes the environment again) and the app serves: no window to keep"
+  else
+    [ "$(con nopython exit)" != running ] && [ "$(con nopython exit)" != 0 ] || fail "S18: the failed start's window did not keep its code until Enter (exit $(con nopython exit))"
+    ok "S18: a start with the app's Python missing keeps its window until Enter, pointing to Doctor.bat (exit $(con nopython exit))"
+  fi
+  kill_install "$H"
+  [ -f "$py" ] || mv "$py.ci-renamed" "$py"
+  # an app that stops at once with an error (its code broken): the window keeps the code and points to Doctor.bat until
+  # Enter, with QuickEdit off while it waits and given back after
+  app=$(app_in_use "$H")
+  printf 'raise SystemExit("CI: this app is broken on purpose")\n' > "$app/backend/src/shaft/__init__.py"
+  touch "$H/updates/reinstall"
+  wincon broken -quickedit 'expect:stopped with an error \(code [0-9]+\)' 'expect:Doctor\.bat in' 'expect:Press Enter to close' \
+    'alive:10' 'enter' 'exit:30' -- "$(wp "$(exe_of "$H")")" start --no-browser || fail "S18: the failed start's window did not stay until Enter (above)"
+  grep -qF "Doctor.bat in $(wp "$H")" "$LOGS/broken.window" || fail "S18: the failed start's window does not point to Doctor.bat in $(wp "$H")"
+  [ "$(con broken exit)" != 0 ] || fail "S18: the failed start exited 0"
+  case "$(con broken mode_running)" in *quickedit=0*) ;; *) fail "S18: QuickEdit is on while the window waits: $(con broken mode_running)";; esac
+  case "$(con broken mode_after)" in *quickedit=1*) ;; *) fail "S18: QuickEdit is not given back: $(con broken mode_after)";; esac
+  ok "S18: a start that fails keeps its window until Enter, says its code and points to Doctor.bat (exit $(con broken exit)); QuickEdit off while it waits ($(con broken mode_running)), back after ($(con broken mode_after))"
+}
+
+win_install_log() {   # S19
+  local H="$T/il/ShaftAnalyser" rc=0 log desk
+  serve_this
+  # the release address on a dead port: the install fails, names its log file in %TEMP%, and that file holds it
+  ONE_LINER_SCRIPT_BASE="$(this_base)" one_liner "$H" "http://127.0.0.1:9/download/$N" "$LOGS/install-dead.log" || rc=$?
+  [ "$rc" != 0 ] || fail "S19: install.ps1 reported success with its release address on a dead port"
+  grep -q "shaft-analyser install failed (install.ps1 line" "$LOGS/install-dead.log" || fail "S19: install.ps1 failed without its failure line"
+  log=$(sed -n 's/^.*What it did is written in \(.*\.log\).*$/\1/p' "$LOGS/install-dead.log" | tail -1 | tr -d '\r')
+  [ -n "$log" ] || fail "S19: install.ps1's failure does not name its log file"
+  "$PY" -I -c "
+import os, sys, tempfile
+p = sys.argv[1]
+norm = lambda d: os.path.normcase(os.path.realpath(d))
+b = open(p, 'rb').read() if os.path.isfile(p) else b''
+text = b.decode('utf-16') if b[:2] in (b'\xff\xfe', b'\xfe\xff') else b.decode('utf-8', 'replace')
+print('log %s: in %s; %%TEMP%% is %s; %d bytes; holds the failure: %s' % (p, norm(os.path.dirname(p)), norm(tempfile.gettempdir()), len(b), 'install failed' in text))
+sys.exit(0 if norm(os.path.dirname(p)) == norm(tempfile.gettempdir()) and 'install failed' in text else 1)
+" "$log" || fail "S19: the log file it names ($log) is not in %TEMP%, does not exist or does not hold the failure"
+  ok "S19: a failed install names its log file in %TEMP% ($log), which holds what it did and the failure"
+  # a desktop no one may write to (a locked-down company desktop): the install goes on and says it made no shortcuts
+  desk=$(powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')" | tr -d '\r')
+  icacls "$desk" //deny "$USERNAME:(W)" > /dev/null || fail "could not deny writing to the desktop (the scenario would prove nothing)"
+  rc=0; one_liner "$H" "$(this_base)" "$LOGS/install-desk.log" || rc=$?
+  icacls "$desk" //remove:d "$USERNAME" > /dev/null || true
+  HOMES+=("$H")
+  [ "$rc" = 0 ] || fail "S19: the install failed when only its desktop shortcut could not be made"
+  grep -q "Could not add the Start-menu and desktop shortcuts (" "$LOGS/install-desk.log" || fail "S19: the install did not say it could not add its shortcuts"
+  [ ! -e "$(up "$desk")/Shaft Analyser.lnk" ] || fail "S19: a desktop shortcut was made after all (the scenario proved nothing)"
+  "$(exe_of "$H")" version | grep -F "$N" || fail "S19: the install does not run"
+  ok "S19: a desktop it cannot write to: the install goes on and says '$(grep -o "Could not add the Start-menu and desktop shortcuts ([^)]*)" "$LOGS/install-desk.log" | head -1)'"
+}
+
+win_running() {   # S20, S22
+  local H="$T/ar/ShaftAnalyser" a pid port=8790
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
+  say "$(probe browser | tr -d '\r')"
+  # an app of this install left running on a port a launch does not look on (8765-8784), its launcher and its port
+  # file gone: it holds the workspace, so the app a new start runs refuses (code 3)
+  SHAFT_AUTO_UPDATE=0 launch left "$(exe_of "$H")" start --no-browser --port $port; a=$LAUNCHED
+  for _ in $(seq $UP); do probe version $port > /dev/null 2>&1 && break; sleep 1; done
+  probe version $port > /dev/null || fail "the app did not come up on $port"
+  kill_only "$a"; sleep 2
+  rm -f "$H/updates/port.txt"
+  probe version $port > /dev/null || fail "the app stopped with its launcher (the scenario would prove nothing)"
+  pid=$(netstat -ano | tr -d '\r' | awk -v p="127.0.0.1:$port" '$2 == p && $4 == "LISTENING" {print $5; exit}')
+  if [ -f "$H/workspace/.serve.json" ]; then
+    say "the app wrote .serve.json: $(cat "$H/workspace/.serve.json")"
+    pid=$(probe field "$(wp "$H/workspace/.serve.json")" pid | tr -d '\r')
+  else
+    printf '{"pid": %s, "port": %s}\n' "$pid" "$port" > "$H/workspace/.serve.json"
+    say "this build's app writes no .serve.json (the backend's half of it is not in this build): written here as the app will, {\"pid\": $pid, \"port\": $port}"
+  fi
+  ok "an app of the install left running on $port (process $pid), its launcher gone"
+  trace_on running
+  SHAFT_AUTO_UPDATE=0 wincon exit3 -quickedit "expect:already running at http://127\\.0\\.0\\.1:$port \\(process $pid\\), so this window started nothing new" \
+    'expect:Opening it in your browser' 'expect:Press Enter to close' 'alive:15' 'enter' 'exit:30' -- "$(wp "$(exe_of "$H")")" start \
+    || fail "S20: the window of a start whose app found the workspace served (code 3) did not say where it runs, or did not stay until Enter (above)"
+  sleep 3
+  trace_off running
+  [ "$(con exit3 exit)" = 3 ] || fail "S20: the start exited $(con exit3 exit), not 3 (the app's code when another app serves its workspace, which the launcher passes on)"
+  case "$(con exit3 mode_running)" in *quickedit=0*) ;; *) fail "S20: QuickEdit is on while the window waits: $(con exit3 mode_running)";; esac
+  case "$(con exit3 mode_after)" in *quickedit=1*) ;; *) fail "S20: QuickEdit is not given back: $(con exit3 mode_after)";; esac
+  ok "S20: the app already running: the window says 'already running at http://127.0.0.1:$port (process $pid)', opens it, stays until Enter (still open 15 s later), exit 3; QuickEdit off while it waits ($(con exit3 mode_running)), back after ($(con exit3 mode_after))"
+  no_script_host running
+  ok "S22: the running app opened through the shell, by $(opened_browser running); no rundll32, PowerShell or script host (Win32_ProcessStartTrace)"
+  # a second start while the launcher's app runs: it says where the app is, opens it, and its window closes by itself
+  kill_install "$H"; rm -f "$H/workspace/.serve.json"
+  SHAFT_AUTO_UPDATE=0 launch app "$(exe_of "$H")" start --no-browser; a=$LAUNCHED
+  port=$(wait_up "$H" $UP) || fail "the app did not come up"
+  SHAFT_AUTO_UPDATE=0 wincon second "expect:already running at http://127\\.0\\.0\\.1:$port; opening it in your browser" \
+    'expect:closes by itself in 10 seconds' 'alive:7' 'exit:10' -- "$(wp "$(exe_of "$H")")" start \
+    || fail "S20: a second start while the app runs did not say where it is, or its window did not close by itself (above)"
+  [ "$(con second exit)" = 0 ] || fail "S20: a second start while the app runs exited $(con second exit), not 0"
+  ok "S20: a second start while the app runs says 'already running at http://127.0.0.1:$port', opens it, stays 10 s and closes by itself, exit 0"
+  kill_tree "$a"
+}
+
+win_starting() {   # S21, S22
+  local H="$T/st/ShaftAnalyser" a port
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
+  say "$(probe browser | tr -d '\r')"
+  trace_on starting
+  # during the first start's preparation (the app's package linked again: a few seconds), a second start: the app is
+  # starting in another window; it waits for it, then says where it is, and its window closes by itself
+  touch "$H/updates/reinstall"
+  SHAFT_AUTO_UPDATE=0 launch first "$(exe_of "$H")" start; a=$LAUNCHED   # the browser allowed, as the shortcut starts it
+  wait_line "$LOGS/first.log" 'Preparing Python' 60 || fail "the first start never prepared"
+  SHAFT_AUTO_UPDATE=0 wincon second 'expect:starting in another window; waiting for it' \
+    'expect:it opens in your browser when ready|already running at http' 'expect:closes by itself in 10 seconds' 'alive:7' 'exit:10' \
+    -- "$(wp "$(exe_of "$H")")" start || fail "S21: a start during another's preparation did not say so, or its window did not stay 10 s and close (above)"
+  [ "$(con second exit)" = 0 ] || fail "S21: the second start exited $(con second exit), not 0"
+  ok "S21: a start during another's preparation: '$(grep -o 'Shaft Analyser is starting in another window; waiting for it' "$LOGS/second.window" | head -1)', then '$(grep -oE 'it opens in your browser when ready[^)]*\)|already running at http[^;]*' "$LOGS/second.window" | head -1)'; stayed 10 s, closed by itself, exit 0"
+  port=$(wait_up "$H" $UP) || fail "the first start's app did not come up"
+  sleep 5   # its launcher opens the browser at the app's first answer
+  kill_tree "$a"; kill_install "$H"
+  # after the first start wrote where its app will be, before the app answers: the second start says it opens in the
+  # browser when ready, and its window closes by itself
+  rm -f "$H/updates/port.txt"
+  SHAFT_AUTO_UPDATE=0 launch first2 "$(exe_of "$H")" start; a=$LAUNCHED
+  wait_line "$H/updates/port.txt" '^answered=0' 120 || fail "the first start never wrote its port file"
+  grep -q '^browser=1' "$H/updates/port.txt" || fail "the first start's port file does not say it opens the browser"
+  SHAFT_AUTO_UPDATE=0 wincon third 'expect:starting in another window; it opens in your browser when ready \(http://127\.0\.0\.1:[0-9]+\)' \
+    'expect:closes by itself in 10 seconds' 'alive:7' 'exit:10' -- "$(wp "$(exe_of "$H")")" start \
+    || fail "S21: a start while another's app was starting did not say so, or its window did not stay 10 s and close (above)"
+  [ "$(con third exit)" = 0 ] || fail "S21: the third start exited $(con third exit), not 0"
+  ok "S21: a start while another's app starts says '$(grep -o 'starting in another window; it opens in your browser when ready ([^)]*)' "$LOGS/third.window" | head -1)', stays 10 s, closes by itself, exit 0"
+  port=$(wait_up "$H" $UP) || fail "the first start's app did not come up"
+  sleep 5
+  trace_off starting
+  no_script_host starting
+  ok "S22: the first start opened its app through the shell, by $(opened_browser starting); no rundll32, PowerShell or script host (Win32_ProcessStartTrace)"
+  kill_tree "$a"
+}
+
+win_held_launcher() {   # S23
+  local H="$T/hl/ShaftAnalyser" B="$T/next" a port f m
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
+  next_release "$B" v9.9.9 slow
+  serve "$B" v9.9.9 8012 --gate "$(wp "$T/allow-next")"
+  SHAFT_UPDATE_BASE=http://127.0.0.1:8012 SHAFT_UPDATE_CHECK_S=2 launch hl "$(exe_of "$H")" start --no-browser; a=$LAUNCHED
+  port=$(wait_version "$H" "$N" $UP) || fail "$N did not come up"
+  ok "$N serves on $port; v9.9.9 (this build's app and launcher) is the next release"
+  # the running launcher's file held as an antivirus scan holds it: open, reading, sharing no deletion (no rename)
+  f=$(wp "$(exe_of "$H")"); m="$T/holding-launcher"
+  powershell -NoProfile -Command "\$ErrorActionPreference = 'Stop'; \$f = [IO.File]::Open('$f', 'Open', 'Read', 'Read');
+    if (\$f) { [IO.File]::WriteAllText('$(wp "$m")', 'open') }; Start-Sleep 900" > "$LOGS/holder.log" 2>&1 &
+  HOLDERS+=($!); SA_PIDS+=($!)
+  for _ in $(seq 60); do [ -f "$m" ] && break; sleep 0.5; done
+  [ -f "$m" ] || fail "the launcher's file could not be held open ($(cat "$LOGS/holder.log")): the scenario would prove nothing"
+  ok "shaft-analyser.exe held open by another program (read, shared for reading only)"
+  touch "$T/allow-next"; say "update allowed: /latest -> v9.9.9"
+  wait_line "$LOGS/hl.log" 'could not be put in place' 300 || fail "S23: no word about the new launcher within 5 min (the update: $(grep -iE 'v9\.9\.9|update' "$LOGS/hl.log" | tail -3 | tr '\n' ' '))"
+  grep -q "Installed v9.9.9" "$LOGS/hl.log" || fail "S23: v9.9.9 was not installed (the scenario would prove nothing)"
+  local said; said=$({ grep -m1 'could not be put in place' "$LOGS/hl.log" || true; } | tr -d '\r')
+  case "$said" in "The new launcher of v9.9.9 could not be put in place ("*"); this one keeps running."*) ;;
+    *) fail "S23: the window said '$said'";; esac
+  ok "S23: the window says: $said"
+  # a launch during that update's first start (its app reading every file for the first time)
+  wait_line "$H/updates/port.txt" '^updating=v9\.9\.9' 180 || fail "the start of v9.9.9 after its update never wrote its port file"
+  SHAFT_AUTO_UPDATE=0 wincon during 'expect:Version v9\.9\.9 is still starting after its update' 'expect:closes by itself in 10 seconds' \
+    'alive:7' 'exit:10' -- "$(wp "$(exe_of "$H")")" start || fail "S23: a start during the update's first start did not say it is still starting, or its window did not stay 10 s and close (above)"
+  [ "$(con during exit)" = 0 ] || fail "S23: the start during the update exited $(con during exit), not 0"
+  ok "S23: a start during the update's first start says '$(grep -o 'Version v9\.9\.9 is still starting after its update ([^)]*)' "$LOGS/during.window" | head -1)', stays 10 s, exit 0"
+  port=$(wait_version "$H" v9.9.9 $UP) || fail "S23: v9.9.9 did not come up with the launcher that kept running"
+  "$(exe_of "$H")" version | tee "$LOGS/version.log" | grep -qF "(launcher $N)" || fail "S23: the launcher in use is not $N's: $(cat "$LOGS/version.log")"
+  holders_alive "$(wp "$H")"
+  exactly_one "$H"; shaft_kept "$H"
+  ok "S23: v9.9.9 serves on $port, started by $N's launcher, which kept running while held"
+  kill_tree "$a"
+}
+
 case $SCENARIO in
   self-update-holders) self_update holders ;;
   self-update-export|self-update) self_update export ;;
@@ -412,5 +794,11 @@ case $SCENARIO in
   profile-paths) profile_paths ;;
   offline) offline ;;
   rollback) rollback ;;
+  win-uninstall) win_uninstall ;;
+  win-doctor) win_doctor ;;
+  win-install-log) win_install_log ;;
+  win-already-running) win_running ;;
+  win-starting) win_starting ;;
+  win-held-launcher) win_held_launcher ;;
   *) fail "unknown scenario $SCENARIO" ;;
 esac

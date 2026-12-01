@@ -126,10 +126,15 @@ jobs:
       - name: Launcher tests
         working-directory: launcher
         # CI is set on purpose: the Windows tests that change the registry, PATH and shortcuts (install.ps1, the
-        # Known Folders search, app-* folders) skip without it. -count=1: never a cached pass.
+        # Known Folders search, app-* folders) skip without it, as do the real-Windows proofs (a console window of
+        # their own, a link type registered for the shell). -count=1: never a cached pass. -v on Windows: each test's
+        # PASS line, and what the proofs read back from Windows (winproofs_windows_test.go), are in this log.
         env:
           CI: "true"
-        run: go vet ./... && go test -count=1 ./...
+        run: |
+          v=""
+          if [ "$RUNNER_OS" = Windows ]; then v=-v; fi
+          go vet ./... && go test -count=1 $v ./...
 
   build:
     # alongside the unit tests (publish needs both)
