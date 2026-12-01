@@ -2,8 +2,9 @@
 # Win32_ProcessStartTrace: the kernel's process-start events, for every process however short-lived (an administrator's
 # trace, as the runners run). <ready> is written once the trace is on; once <stop> exists it waits 3 s for the last
 # events and writes one line per process started to <out>, in the order they started: "<pid>\t<parent pid>\t<name>".
-# A PowerShell, pwsh, rundll32 or script host gets two more fields, read as it starts: its parent's name and its own
-# command line (to say who started it, and why, when it is not a launcher).
+# A PowerShell, pwsh, rundll32 or script host gets two more fields, read as it starts: its parent (its command line, so
+# a service's svchost names the service) and its own command line (to say who started it, and why, when it is not a
+# launcher).
 param([Parameter(Mandatory = $true)][string]$Out, [Parameter(Mandatory = $true)][string]$Ready,
       [Parameter(Mandatory = $true)][string]$Stop)
 $ErrorActionPreference = 'Stop'
@@ -16,9 +17,12 @@ function Read-Started {
     $more = ""
     if ($n.ProcessName -match '^(powershell|pwsh|rundll32|wscript|cscript|mshta)\.exe$') {
       $parent = ""; $line = ""
-      try { $parent = (Get-Process -Id $n.ParentProcessID -ErrorAction Stop).ProcessName } catch { }
       try { $line = (Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $n.ProcessID) -ErrorAction Stop).CommandLine } catch { }
-      $more = "`t{0}`t{1}" -f $parent, ("$line" -replace "[`t`r`n]", " ")
+      try {
+        $p = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $n.ParentProcessID) -ErrorAction Stop
+        $parent = if ($p.CommandLine) { $p.CommandLine } else { $p.Name }
+      } catch { }
+      $more = "`t{0}`t{1}" -f ("$parent" -replace "[`t`r`n]", " "), ("$line" -replace "[`t`r`n]", " ")
     }
     $rows.Add(("{0}`t{1}`t{2}{3}" -f $n.ProcessID, $n.ParentProcessID, $n.ProcessName, $more))
     Remove-Event -EventIdentifier $e.EventIdentifier

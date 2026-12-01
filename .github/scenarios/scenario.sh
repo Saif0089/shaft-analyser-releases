@@ -147,7 +147,7 @@ trace_off() {
   touch "$T/$n.stop"
   wait_exit "$TRACER" 60
   [ "$RC" = 0 ] || fail "the process-start trace did not end (exit $RC): $(cat "$LOGS/$n.trace")"
-  probe tree "$(wp "$LOGS/$n.procs")" | tr -d '\r' > "$LOGS/$n.tree"
+  probe tree "$(wp "$LOGS/$n.procs")" | tr -d '\r' > "$LOGS/$n.tree" || fail "the process-start trace could not be read"
   sed "s/^/    trace $n| /" "$LOGS/$n.tree"
   grep -qi '^other .* cmd\.exe$' "$LOGS/$n.tree" || fail "the process-start trace did not see its control (cmd.exe): it would prove nothing"
 }
@@ -548,7 +548,7 @@ win_uninstall() {   # S17
   plant_shaft "$H"
   # the user PATH: a REG_EXPAND_SZ with %VAR% entries of its own, this install as the installer wrote it, and again
   # written with a %VAR% and a trailing backslash
-  want=$(probe userpath plant "$(wp "$H")" | tr -d '\r')
+  want=$(probe userpath plant "$(wp "$H")" | tr -d '\r') || fail "the user PATH could not be planted"
   say "user PATH planted (REG_EXPAND_SZ); the uninstall must leave: $want"
   trace_on uninstall
   "$(exe_of "$H")" uninstall < /dev/null > "$LOGS/uninstall.log" 2>&1 || rc=$?
@@ -557,10 +557,10 @@ win_uninstall() {   # S17
   [ "$rc" = 0 ] || fail "S17: uninstall exited $rc"
   grep -q '^root ' "$LOGS/uninstall.tree" || fail "the process-start trace did not see the uninstall start (it would prove nothing)"
   no_script_host uninstall
-  local started; started=$(grep -E '^child ' "$LOGS/uninstall.tree" | awk '{print $4}' | sort -u | tr '\n' ' ')
+  local started; started=$({ grep -E '^child ' "$LOGS/uninstall.tree" || true; } | awk '{print $4}' | sort -u | tr '\n' ' ')
   ok "S17: the uninstall started no PowerShell, pwsh, rundll32 or script host (Win32_ProcessStartTrace); it started: ${started:-nothing}"
   grep '^note ' "$LOGS/uninstall.tree" | sed 's/^/S17: meanwhile, by another program: /' || true
-  last=$(grep -v '^[[:space:]]*$' "$LOGS/uninstall.log" | tail -1 | tr -d '\r')
+  last=$({ grep -v '^[[:space:]]*$' "$LOGS/uninstall.log" || true; } | tail -1 | tr -d '\r')
   line="Shaft Analyser is removed. Delete the folder $(wp "$H") to finish (your workspace with its shafts is in it: keep it if you want them)."
   [ "$last" = "$line" ] || fail "S17: the closing line is '$last', not '$line'"
   ok "S17: the closing line: $last"
@@ -766,7 +766,7 @@ win_held_launcher() {   # S23
   touch "$T/allow-next"; say "update allowed: /latest -> v9.9.9"
   wait_line "$LOGS/hl.log" 'could not be put in place' 300 || fail "S23: no word about the new launcher within 5 min (the update: $(grep -iE 'v9\.9\.9|update' "$LOGS/hl.log" | tail -3 | tr '\n' ' '))"
   grep -q "Installed v9.9.9" "$LOGS/hl.log" || fail "S23: v9.9.9 was not installed (the scenario would prove nothing)"
-  local said; said=$(grep -m1 'could not be put in place' "$LOGS/hl.log" | tr -d '\r')
+  local said; said=$({ grep -m1 'could not be put in place' "$LOGS/hl.log" || true; } | tr -d '\r')
   case "$said" in "The new launcher of v9.9.9 could not be put in place ("*"); this one keeps running."*) ;;
     *) fail "S23: the window said '$said'";; esac
   ok "S23: the window says: $said"
