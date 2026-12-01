@@ -51,6 +51,7 @@ permissions:
   contents: read
 
 env:
+  SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
   RELEASES_REPO: ${{ github.repository }}
   SOURCE_REPO: Saif0089/delta_scan_shaft_analyser
   DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
@@ -201,6 +202,8 @@ jobs:
           done
           exit $rc
       - name: Package
+        env:
+          SHAFT_REPORTING_JSON: ${{ secrets.SHAFT_REPORTING_JSON }}   # where installed copies send error reports (app/config/reporting.json)
         run: python3 packaging/make_release.py ${{ steps.v.outputs.version }} dist dist-bin synthetic_shaft.laz
       # one artifact per platform package and one for the rest: each check downloads only what it installs, publish all
       - uses: actions/upload-artifact@v4

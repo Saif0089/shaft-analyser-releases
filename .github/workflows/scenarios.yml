@@ -23,6 +23,7 @@ permissions:
   actions: read
 
 env:
+  SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
   ART: ${{ inputs.artifacts_run }}
   VER: ${{ inputs.version }}
 

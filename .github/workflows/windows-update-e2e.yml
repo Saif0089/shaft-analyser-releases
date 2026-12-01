@@ -41,6 +41,7 @@ permissions:
   contents: read
 
 env:
+  SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
   SOURCE_REPO: Saif0089/delta_scan_shaft_analyser
   RELEASES_REPO: ${{ github.repository }}
 

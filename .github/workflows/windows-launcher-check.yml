@@ -10,6 +10,7 @@ on:
       ref: { description: "source ref", default: "main" }
       named: { description: "named-version install: two full releases, older first (empty: not run)", default: "" }
 env:
+  SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
   SOURCE_REPO: Saif0089/delta_scan_shaft_analyser
 jobs:
   check:
