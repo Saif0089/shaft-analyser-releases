@@ -109,15 +109,18 @@ HOLDERS=(); OPENED=()
 # ---- Windows: a window as the desktop shortcut opens one; what a command starts --------------------------------------
 # wincon <name> [wincon.go's options and steps] -- <program> [args]: the program in a console window of its own, watched
 # as a person watches it (wincon.go's header): its report in $LOGS/<name>.con, the window's text in $LOGS/<name>.window.
-# Built here from wincon.go the first time. Its arguments are passed as they are (Windows paths: wp).
+# Built from wincon.go by wincon_build (at a scenario's start: a window watched at a given moment must not wait for a
+# build). Its arguments are passed as they are (Windows paths: wp).
 WINCON=""
+wincon_build() {
+  [ -z "$WINCON" ] || return 0
+  WINCON="$T/wincon.exe"
+  go build -o "$(wp "$WINCON")" "$(wp "$HERE/wincon.go")" > "$LOGS/wincon-build.log" 2>&1 \
+    || fail "the console helper wincon.go did not build: $(cat "$LOGS/wincon-build.log")"
+}
 wincon() {
   local name=$1 rc=0; shift
-  if [ -z "$WINCON" ]; then
-    WINCON="$T/wincon.exe"
-    go build -o "$(wp "$WINCON")" "$(wp "$HERE/wincon.go")" > "$LOGS/wincon-build.log" 2>&1 \
-      || fail "the console helper wincon.go did not build: $(cat "$LOGS/wincon-build.log")"
-  fi
+  wincon_build
   MSYS2_ARG_CONV_EXCL='*' "$WINCON" -out "$(wp "$LOGS/$name.window")" "$@" > "$LOGS/$name.con" 2>&1 || rc=$?
   sed "s/^/    $name| /" "$LOGS/$name.con"
   return $rc
@@ -577,7 +580,7 @@ explorer_at() {
 
 win_doctor() {   # S18
   local H="$T/doc/ShaftAnalyser" py rc how app
-  serve_this; install_this "$H"; plant_shaft "$H"
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
   py="$H/.tools/venv/Scripts/python.exe"
   [ -f "$py" ] && [ -f "$H/Doctor.bat" ] || fail "no app Python or no Doctor.bat in $(wp "$H") (the scenario would prove nothing)"
   mv "$py" "$py.ci-renamed"
@@ -653,7 +656,7 @@ sys.exit(0 if norm(os.path.dirname(p)) == norm(tempfile.gettempdir()) and 'insta
 
 win_running() {   # S20, S22
   local H="$T/ar/ShaftAnalyser" a pid port=8790
-  serve_this; install_this "$H"; plant_shaft "$H"
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
   say "$(probe browser | tr -d '\r')"
   # an app of this install left running on a port a launch does not look on (8765-8784), its launcher and its port
   # file gone: it holds the workspace, so the app a new start runs refuses (code 3)
@@ -698,7 +701,7 @@ win_running() {   # S20, S22
 
 win_starting() {   # S21, S22
   local H="$T/st/ShaftAnalyser" a port
-  serve_this; install_this "$H"; plant_shaft "$H"
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
   say "$(probe browser | tr -d '\r')"
   trace_on starting
   # during the first start's preparation (the app's package linked again: a few seconds), a second start: the app is
@@ -735,7 +738,7 @@ win_starting() {   # S21, S22
 
 win_held_launcher() {   # S23
   local H="$T/hl/ShaftAnalyser" B="$T/next" a port f m
-  serve_this; install_this "$H"; plant_shaft "$H"
+  wincon_build; serve_this; install_this "$H"; plant_shaft "$H"
   next_release "$B" v9.9.9 slow
   serve "$B" v9.9.9 8012 --gate "$(wp "$T/allow-next")"
   SHAFT_UPDATE_BASE=http://127.0.0.1:8012 SHAFT_UPDATE_CHECK_S=2 launch hl "$(exe_of "$H")" start --no-browser; a=$LAUNCHED
