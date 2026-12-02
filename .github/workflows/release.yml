@@ -94,7 +94,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60   # the M4-complete line carries about 4,000 backend tests: Windows ran 29 min before the launcher tests
     defaults:
       run:
         shell: bash
