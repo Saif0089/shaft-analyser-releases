@@ -11,13 +11,15 @@ name: seg-hang-proof
 # DEPTH_M: this leg's shaft depth (empty: depth_m); RIG_FRAC > 0: a memory probe, not the app's own data path - after the
 # correction check inflate.py marks that share of the points as equipment copies (rig_points.npz), so that segmentation's
 # pool workers get start data the size a mobile scan with equipment copies gives them.
+# Runs joined by + make one leg: they run in turn on the same runner, on one generated scan (same OS and depth; refs and
+# the rest may differ), so that their results can be compared on identical hardware.
 # A push to this branch runs nothing but the plan job (it only registers the workflow).
 on:
   push:
     branches: [proof/win-seg-hang]
   workflow_dispatch:
     inputs:
-      legs: { description: "space separated REF@OS[@WORKERS[@HOLD_S[@DEPTH_M[@RIG_FRAC]]]]", default: "v0.3.19@windows v0.3.20@windows v0.3.20@linux" }
+      legs: { description: "space separated legs, each RUN[+RUN...], RUN = REF@OS[@WORKERS[@HOLD_S[@DEPTH_M[@RIG_FRAC]]]]", default: "v0.3.19@windows v0.3.20@windows v0.3.20@linux" }
       depth_m: { description: "synthetic shaft depth, m", default: "120" }
       density: { description: "points per m2 of surface", default: "9000" }
       hang_min: { description: "a stage whose progress has not moved for this long is a hang", default: "20" }
@@ -50,20 +52,33 @@ jobs:
           python3 - <<'PY'
           import json, os
           legs, names = [], set()
-          for tok in os.environ.get("LEGS", "").split():
-              parts = tok.split("@") + ["", "", "", "", ""]
-              ref, osn = parts[0], parts[1] or "windows"
-              workers, hold = int(parts[2] or 0), int(parts[3] or 0)
-              depth, rig = parts[4], parts[5] or "0"
-              float(depth or 0), float(rig)
-              runner = {"windows": "windows-latest", "linux": "ubuntu-latest"}.get(osn, osn)
-              name = (f"{ref}-{osn}-w{workers or 'def'}" + (f"-hold{hold}" if hold else "") + (f"-d{depth}" if depth else "")
-                      + (f"-rig{rig}" if float(rig) else ""))
+          for li, tok in enumerate(os.environ.get("LEGS", "").split(), 1):
+              runs = []
+              for sub in tok.split("+"):
+                  parts = sub.split("@") + ["", "", "", "", ""]
+                  ref, osn = parts[0], parts[1] or "windows"
+                  workers, hold = int(parts[2] or 0), int(parts[3] or 0)
+                  depth, rig = parts[4], parts[5] or "0"
+                  float(depth or 0), float(rig)
+                  runs.append({"ref": ref, "osn": osn, "workers": workers, "hold": hold, "depth": depth, "rig": rig})
+              osn, depth = runs[0]["osn"], runs[0]["depth"]
+              if any(r["osn"] != osn or r["depth"] != depth for r in runs):
+                  raise SystemExit(f"{tok}: the runs of one leg share its runner and its scan (same OS and depth)")
+              for k, r in enumerate(runs, 1):
+                  r["name"] = ((f"seq{li}.{k}-" if len(runs) > 1 else "") + f"{r['ref']}-{osn}-w{r['workers'] or 'def'}"
+                               + (f"-hold{r['hold']}" if r["hold"] else "") + (f"-d{depth}" if depth else "")
+                               + (f"-rig{r['rig']}" if float(r["rig"]) else ""))
+                  r["src"] = f"src-{r['ref']}/backend"
+                  del r["osn"], r["depth"]
+              name = runs[0]["name"] if len(runs) == 1 else f"seq{li}-{osn}" + (f"-d{depth}" if depth else "")
               base, i = name, 2
               while name in names:
                   name, i = f"{base}-{i}", i + 1
               names.add(name)
-              legs.append({"ref": ref, "os": runner, "workers": workers, "hold": hold, "depth": depth, "rig": rig, "name": name})
+              runner = {"windows": "windows-latest", "linux": "ubuntu-latest"}.get(osn, osn)
+              refs = list(dict.fromkeys(r["ref"] for r in runs))
+              legs.append({"name": name, "os": runner, "depth": depth, "refs": " ".join(refs), "first_ref": refs[0],
+                           "runs": json.dumps(runs)})
           print(json.dumps(legs, indent=1))
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"legs={json.dumps(legs)}\n")
@@ -101,15 +116,21 @@ jobs:
       - uses: actions/checkout@v4
         with: { sparse-checkout: .github/seg-hang-proof, path: proof, persist-credentials: false }
       - uses: actions/checkout@v4
-        with: { repository: "${{ env.SOURCE_REPO }}", ref: "${{ matrix.ref }}", token: "${{ secrets.SOURCE_TOKEN }}", path: src, persist-credentials: false }
+        with: { repository: "${{ env.SOURCE_REPO }}", ref: "${{ matrix.first_ref }}", token: "${{ secrets.SOURCE_TOKEN }}", path: src, fetch-depth: 0, persist-credentials: false }
       - uses: astral-sh/setup-uv@v6
         with: { enable-cache: true, cache-dependency-glob: src/backend/uv.lock }
-      - name: The app's environment (uv sync, as the launcher does)
-        working-directory: src/backend
+      - name: The app's environments (one per ref; uv sync, as the launcher does)
+        working-directory: src
         shell: bash
+        env:
+          REFS: ${{ matrix.refs }}
         run: |
-          git -C .. log -1 --format='source %H %s'
-          uv sync --python 3.12 --frozen --no-dev
+          for r in $REFS; do
+            git worktree add --detach "../src-$r" "$r"
+            git -C "../src-$r" log -1 --format="source $r: %H %s"
+            (cd "../src-$r/backend" && uv sync --python 3.12 --frozen --no-dev)
+          done
+          cd "../src-${{ matrix.first_ref }}/backend"
           uv run --frozen --no-dev python -c "import sys, numpy, scipy; print(sys.version); print('numpy', numpy.__version__, 'scipy', scipy.__version__); numpy.show_runtime()"
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
@@ -122,7 +143,7 @@ jobs:
             sudo sysctl -w kernel.yama.ptrace_scope=0
             sudo mkdir -p /mnt/proof && sudo chown "$(id -u):$(id -g)" /mnt/proof || true
           fi
-      - name: Run (${{ matrix.ref }}, workers ${{ matrix.workers }}, hold ${{ matrix.hold }} s)
+      - name: Run (${{ matrix.name }})
         shell: bash
         timeout-minutes: 318
         env:
@@ -131,12 +152,12 @@ jobs:
           HANG: ${{ inputs.hang_min }}
           STALL: ${{ inputs.stall_min }}
           DEADLINE: ${{ inputs.deadline_min }}
+          RUNS: ${{ matrix.runs }}
         run: |
           if [ "$RUNNER_OS" = Windows ]; then WORK="D:/proof C:/proof"; else WORK="/mnt/proof $HOME/proof"; fi
-          python proof/.github/seg-hang-proof/harness.py --src src/backend --proof proof/.github/seg-hang-proof \
-            --work $WORK --out "out/${{ matrix.name }}" --leg "${{ matrix.name }}" --ref "${{ matrix.ref }}" \
-            --depth "$DEPTH" --density "$DENSITY" --workers "${{ matrix.workers }}" --hold-s "${{ matrix.hold }}" --rig-frac "${{ matrix.rig }}" \
-            --hang-min "$HANG" --stall-min "$STALL" --deadline-min "$DEADLINE"
+          python proof/.github/seg-hang-proof/harness.py --proof proof/.github/seg-hang-proof --work $WORK \
+            --out "out/${{ matrix.name }}" --leg "${{ matrix.name }}" --runs "$RUNS" \
+            --depth "$DEPTH" --density "$DENSITY" --hang-min "$HANG" --stall-min "$STALL" --deadline-min "$DEADLINE"
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "proof-${{ matrix.name }}", path: "out/${{ matrix.name }}", retention-days: 30, if-no-files-found: warn }

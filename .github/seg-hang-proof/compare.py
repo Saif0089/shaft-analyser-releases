@@ -173,7 +173,7 @@ def table(done: list, key: str, lines: list, comp: dict, kept_dir: str) -> None:
 def main() -> int:
     root = Path(sys.argv[1])
     legs = []
-    for f in sorted(root.glob("*/summary.json")):
+    for f in sorted(root.rglob("summary.json")):
         s = json.loads(f.read_text(encoding="utf-8"))
         s["_dir"] = f.parent
         dj = f.parent / "digests.json"
@@ -193,12 +193,12 @@ def main() -> int:
             if v is None and isinstance(s.get("app_stages"), dict):
                 v = (s["app_stages"].get(x) or {}).get("seconds")
             st.append(str(v) if v is not None else "-")
-        out = s.get("outcome")
+        out = str(s.get("outcome"))
         if s.get("hang"):
             out += f" at {s['hang'].get('stage')} {s['hang'].get('pct')}% ({s['hang'].get('message')})"
         elif s.get("error"):
             out += f": {s['error'][:80]}"
-        lines.append(f"| {s['leg']} | {s['ref']} | {s.get('platform')} | {s.get('workers') or 'default'} | "
+        lines.append(f"| {s['leg']} | {s.get('ref')} | {s.get('platform')} | {s.get('workers') or 'default'} | "
                      f"{s.get('hold_s') or 0:g} | {s.get('points', 0):,} | {str(s.get('laz_sha256'))[:12]} | "
                      + " | ".join(st) + " | "
                      + " | ".join(g((pk.get(k) or {}).get("value")) for k in ("tree_ws", "tree_private", "sys_used",
@@ -208,6 +208,10 @@ def main() -> int:
     by_laz: dict = {}
     for s in legs:
         by_laz.setdefault(s.get("laz_sha256"), []).append(s["leg"])
+    same: dict = {}
+    for s in legs:
+        if (s.get("runs_in_job") or 1) > 1:
+            same.setdefault(s.get("job_leg"), []).append(s)
     lines.append("Inputs: " + "; ".join(f"LAZ {str(k)[:16]}: {', '.join(v)}" for k, v in by_laz.items()))
     lines.append("")
     for s in legs:
@@ -227,7 +231,15 @@ def main() -> int:
             lines.append(f"- {s['leg']}: " + "; ".join(extra))
     lines.append("")
 
-    comp: dict = {"groups": {}}
+    comp: dict = {"groups": {}, "same_machine": {}}
+    for job, runs in same.items():
+        done = [s for s in sorted(runs, key=lambda s: s.get("run_index") or 0)
+                if s.get("outcome") == "completed" and s.get("digests")]
+        lines.append(f"### Same machine: {job} ({len(runs)} runs in turn on one runner, CPU {runs[0].get('cpu_model')}, "
+                     f"one scan {str(runs[0].get('laz_sha256'))[:16]}; {len(done)} completed)")
+        lines.append("")
+        comp["same_machine"][job] = sm = {}
+        _outputs(done, lines, sm)
     groups_in: dict = {}
     for s in legs:
         if s.get("outcome") == "completed" and s.get("digests"):

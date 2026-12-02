@@ -547,78 +547,30 @@ def write_summary_md(s: dict) -> str:
     return "\n".join(rows) + "\n"
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src", required=True, help="the source checkout's backend folder")
-    ap.add_argument("--proof", required=True, help="this folder (gen.py, ctxprobe.py, hold/)")
-    ap.add_argument("--work", required=True, nargs="+", help="candidate work folders: the one with most free space is used")
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--leg", required=True)
-    ap.add_argument("--ref", required=True)
-    ap.add_argument("--depth", type=float, default=120.0)
-    ap.add_argument("--density", type=float, default=9000.0)
-    ap.add_argument("--workers", type=int, default=0)
-    ap.add_argument("--hold-s", type=float, default=0.0)
-    ap.add_argument("--rig-frac", type=float, default=0.0, help="memory probe: inflate.py marks this share of points as "
-                    "equipment copies after the correction check (0: the scan as the app made it)")
-    ap.add_argument("--hang-min", type=float, default=20.0)
-    ap.add_argument("--stall-min", type=float, default=10.0)
-    ap.add_argument("--deadline-min", type=float, default=300.0)
-    ap.add_argument("--port", type=int, default=8795)
-    a = ap.parse_args()
-
-    out = Path(a.out).resolve()
+def run_one(a, r: dict, laz: Path, gen: dict, work: Path, out: Path, proof: Path, deadline: float, port: int) -> dict:
+    """One run of the app's server on the scan: its summary (also written to out/summary.json)."""
+    src = Path(r["src"]).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    src, proof = Path(a.src).resolve(), Path(a.proof).resolve()
-    deadline = T0 + a.deadline_min * 60
-    cands = []
-    for c in a.work:
-        try:
-            Path(c).mkdir(parents=True, exist_ok=True)
-            cands.append((psutil.disk_usage(c).free, c))
-        except OSError as e:
-            say(f"work folder {c} not usable: {e}")
-    work = Path(max(cands)[1]).resolve()
-    for free, c in cands:
-        say(f"work candidate {c}: {free / GB:.1f} GB free")
-    say(f"work folder: {work}")
+    uv = shutil.which("uv") or "uv"
     vm, sw = psutil.virtual_memory(), psutil.swap_memory()
     ct, cl = commit()
-    s: dict = {"leg": a.leg, "ref": a.ref, "os": f"{platform.system()} {platform.release()} ({platform.version()})",
-               "platform": sys.platform, "cpus": os.cpu_count(), "cpu_model": cpu_model(), "workers": a.workers, "hold_s": a.hold_s, "rig_frac": a.rig_frac,
-               "depth_m": a.depth, "density": a.density, "hang_min": a.hang_min, "stall_min": a.stall_min,
-               "ram_total": vm.total, "swap_total": sw.total, "commit_limit_start": cl, "commit_start": ct,
-               "work": str(work), "work_free_start": psutil.disk_usage(str(work)).free, "outcome": "error",
-               "stage_times": {}, "github_run": os.environ.get("GITHUB_RUN_ID"), "job": os.environ.get("GITHUB_JOB")}
+    s: dict = {"leg": r["name"], "ref": r["ref"], "os": f"{platform.system()} {platform.release()} ({platform.version()})",
+               "platform": sys.platform, "cpus": os.cpu_count(), "cpu_model": cpu_model(), "workers": r["workers"],
+               "hold_s": r["hold"], "rig_frac": r["rig"], "depth_m": a.depth, "density": a.density,
+               "hang_min": a.hang_min, "stall_min": a.stall_min, "ram_total": vm.total, "swap_total": sw.total,
+               "commit_limit_start": cl, "commit_start": ct, "work": str(work),
+               "work_free_start": psutil.disk_usage(str(work)).free, "outcome": "error", "stage_times": {},
+               "github_run": os.environ.get("GITHUB_RUN_ID"), "job_leg": a.leg, "run_index": r["index"],
+               "runs_in_job": r["of"], **{k: gen.get(k) for k in ("points", "gen_seconds", "laz_bytes", "laz_sha256",
+                                                                  "truth_sha256")}}
+    s["stage_times"]["gen"] = gen.get("stage")
+    say(f"===== run {r['index']} of {r['of']}: {r['name']} ({r['ref']}, workers {r['workers'] or 'default'}, "
+        f"hold {r['hold']:g} s, rig_frac {r['rig']:g}) =====")
     sampler = Sampler(out / "samples.csv")
     sampler.t.start()
     app = None
+    ws = work / f"ws{r['index']}"
     try:
-        # 1. the synthetic shaft
-        laz = work / "synthetic_shaft.laz"
-        sampler.set("gen")
-        t = time.time()
-        uv = shutil.which("uv") or "uv"
-        genp = subprocess.Popen([uv, "run", "--frozen", "--no-dev", "python", str(proof / "gen.py"), str(laz),
-                                 str(a.depth), str(a.density)], cwd=src, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", errors="replace")
-        sampler.root_pid = genp.pid
-        gen_out = genp.communicate()[0]
-        (out / "gen.log").write_text(gen_out, encoding="utf-8")
-        if genp.returncode != 0:
-            raise RuntimeError(f"generation failed (exit {genp.returncode}): {gen_out[-2000:]}")
-        got = json.loads(next(line for line in gen_out.splitlines() if line.startswith("GEN "))[4:])
-        s["points"], s["gen_seconds"] = got["points"], got["seconds"]
-        s["stage_times"]["gen"] = {"observed_s": round(time.time() - t, 1), "app_seconds": got["seconds"]}
-        s["laz_bytes"] = laz.stat().st_size
-        s["laz_sha256"] = sha_file(laz)
-        s["truth_sha256"] = sha_file(Path(f"{laz}.truth.json"))
-        say(f"generated {s['points']:,} points in {got['seconds']} s: {laz} {s['laz_bytes'] / GB:.2f} GB, "
-            f"sha256 {s['laz_sha256']}")
-        sampler.root_pid = None
-
-        # 2. the app's server
-        ws = work / "ws"
         if ws.exists():
             shutil.rmtree(ws)
         ws.mkdir(parents=True)
@@ -629,15 +581,15 @@ def main() -> int:
         env = {**os.environ, "SHAFT_WORKSPACE": str(ws), "SHAFT_REPORTS": "0", "SHAFT_CONFIG": str(cfg),
                "SHAFT_PAR_TRACE": "1", "PYTHONUNBUFFERED": "1"}
         env.pop("SHAFT_WORKERS", None)
-        if a.workers > 0:
-            env["SHAFT_WORKERS"] = str(a.workers)
-        if a.hold_s > 0:
-            env.update({"PYTHONPATH": str(proof / "hold"), "PROOF_HOLD_FLAG": str(flag), "PROOF_HOLD_S": f"{a.hold_s:g}",
+        if r["workers"] > 0:
+            env["SHAFT_WORKERS"] = str(r["workers"])
+        if r["hold"] > 0:
+            env.update({"PYTHONPATH": str(proof / "hold"), "PROOF_HOLD_FLAG": str(flag), "PROOF_HOLD_S": f"{r['hold']:g}",
                         "PROOF_HOLD_LOG": str(hold_log)})
         if flag.exists():
             flag.unlink()
         sampler.set("server")
-        app = App(src, ws, a.port, env, out / "server-console.log")
+        app = App(src, ws, port, env, out / "server-console.log")
         app.start()
         sampler.root_pid = app.proc.pid
         sid = app.call("POST", "/api/shafts", {"name": "Synthetic proof shaft", "mine": "Synthetic",
@@ -647,6 +599,8 @@ def main() -> int:
         say(f"shaft {sid}, scan {scid}: importing {laz}")
         before = None
         seg_t0 = None
+        meta: dict = {}
+        roots = sorted({str(ws), str(ws.resolve()), str(ws).replace("\\", "/"), str(work), str(laz)}, key=len, reverse=True)
         try:
             meta = wait_for(app, scid, FIRST, sampler, a.hang_min * 60, deadline, s["stage_times"])
             qc = (meta.get("qc_summary") or {}).get("status")
@@ -654,23 +608,21 @@ def main() -> int:
             say(f"correction check: {qc}")
             if qc == "RED":
                 raise StageFailed("correction check RED on the synthetic shaft: segmentation not started")
-            roots = sorted({str(ws), str(ws.resolve()), str(ws).replace("\\", "/"), str(work), str(laz)}, key=len,
-                           reverse=True)
             s["upstream"] = upstream(scan_dir, roots, out)
             say("upstream digests: " + ", ".join(k + " " + v["sha256"][:10] for k, v in s["upstream"].items()))
-            if a.rig_frac > 0:
-                r = subprocess.run([uv, "run", "--frozen", "--no-dev", "python", str(proof / "inflate.py"), str(scan_dir),
-                                    str(a.rig_frac)], cwd=src, capture_output=True, text=True, encoding="utf-8",
-                                   errors="replace", timeout=1800)
-                line = next((x for x in r.stdout.splitlines() if x.startswith("INFLATE ")), None)
+            if r["rig"] > 0:
+                rr = subprocess.run([uv, "run", "--frozen", "--no-dev", "python", str(proof / "inflate.py"), str(scan_dir),
+                                     str(r["rig"])], cwd=src, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=1800)
+                line = next((x for x in rr.stdout.splitlines() if x.startswith("INFLATE ")), None)
                 if line is None:
-                    raise RuntimeError(f"inflate.py failed: {(r.stdout + r.stderr)[-2000:]}")
+                    raise RuntimeError(f"inflate.py failed: {(rr.stdout + rr.stderr)[-2000:]}")
                 s["inflate"] = json.loads(line[8:])
                 say(f"memory probe: rig_points.npz written: {s['inflate']}")
             before = snapshot(scan_dir)
-            if a.hold_s > 0:
+            if r["hold"] > 0:
                 flag.write_text("hold\n", encoding="utf-8")
-                say(f"hold flag created: every new worker process waits up to {a.hold_s:g} s before reading its start data")
+                say(f"hold flag created: every new worker process waits up to {r['hold']:g} s before reading its start data")
             app.call("POST", f"/api/scans/{scid}/layout/confirm")
             say("proposed layout confirmed: segmentation queued")
             seg_t0 = time.time()
@@ -748,30 +700,14 @@ def main() -> int:
         if before is not None:
             s["kept"] = keep_files(scan_dir, out)
         try:
-            r = subprocess.run([shutil.which("uv") or "uv", "run", "--frozen", "--no-dev", "python",
-                                str(proof / "ctxprobe.py"), str(scan_dir)], cwd=src, capture_output=True, text=True,
-                               timeout=900, encoding="utf-8", errors="replace")
-            line = next((x for x in r.stdout.splitlines() if x.startswith("CTX ")), None)
-            s["ctx_probe"] = json.loads(line[4:]) if line else {"error": (r.stdout + r.stderr)[-2000:]}
+            rr = subprocess.run([uv, "run", "--frozen", "--no-dev", "python", str(proof / "ctxprobe.py"), str(scan_dir)],
+                                cwd=src, capture_output=True, text=True, timeout=900, encoding="utf-8", errors="replace")
+            line = next((x for x in rr.stdout.splitlines() if x.startswith("CTX ")), None)
+            s["ctx_probe"] = json.loads(line[4:]) if line else {"error": (rr.stdout + rr.stderr)[-2000:]}
             say(f"ctx probe: {s['ctx_probe']}")
         except Exception as e:                          # noqa: BLE001
             s["ctx_probe"] = {"error": repr(e)}
-        logs = ws / "logs"
-        if logs.exists():
-            shutil.copytree(logs, out / "logs", dirs_exist_ok=True)
-            s["stall_stack"] = stall_stack(logs)
-            warn = []
-            for f in sorted(logs.glob("backend.log*")):
-                for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if "shaft.parallel" in line and ("did not start" in line or "stopped" in line or "lost a worker" in line):
-                        warn.append(line[:400])
-            s["pool_warnings"] = warn
-        con = out / "server-console.log"
-        if con.exists():
-            par = [line.strip() for line in con.read_text(encoding="utf-8", errors="replace").splitlines()
-                   if line.startswith("[par]")]
-            s["par_trace"] = par[-400:]
-            s["par_trace_count"] = len(par)
+        collect_logs(ws, out, s)
         if hold_log.exists():
             hl = hold_log.read_text(encoding="utf-8").splitlines()
             s["hold"] = {"held": sum(1 for x in hl if x.startswith("held")),
@@ -787,10 +723,7 @@ def main() -> int:
             except Exception:                           # noqa: BLE001
                 pass
             app.stop()
-        logs = (work / "ws" / "logs")
-        if logs.exists():
-            shutil.copytree(logs, out / "logs", dirs_exist_ok=True)
-            s["stall_stack"] = stall_stack(logs)
+        collect_logs(ws, out, s)
     finally:
         s["memory"] = sampler.close()
         s["work_free_end"] = psutil.disk_usage(str(work)).free
@@ -802,7 +735,104 @@ def main() -> int:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
                 f.write(md)
         print(md, flush=True)
-    return 1 if s["outcome"] == "error" else 0
+        shutil.rmtree(ws, ignore_errors=True)          # the next run's disk (a large scan's store is many GB)
+    return s
+
+
+def collect_logs(ws: Path, out: Path, s: dict) -> None:
+    logs = ws / "logs"
+    if logs.exists():
+        shutil.copytree(logs, out / "logs", dirs_exist_ok=True)
+        s["stall_stack"] = stall_stack(logs)
+        warn = []
+        for f in sorted(logs.glob("backend.log*")):
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "shaft.parallel" in line and ("did not start" in line or "stopped" in line or "lost a worker" in line):
+                    warn.append(line[:400])
+        s["pool_warnings"] = warn
+    con = out / "server-console.log"
+    if con.exists():
+        par = [line.strip() for line in con.read_text(encoding="utf-8", errors="replace").splitlines()
+               if line.startswith("[par]")]
+        s["par_trace"] = par[-400:]
+        s["par_trace_count"] = len(par)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--proof", required=True, help="this folder (gen.py, ctxprobe.py, hold/)")
+    ap.add_argument("--work", required=True, nargs="+", help="candidate work folders: the one with most free space is used")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--leg", required=True)
+    ap.add_argument("--runs", required=True, help="JSON list of {ref, src, workers, hold, rig, name}: run in turn on "
+                    "this machine, on one generated scan (generated with the first run's source)")
+    ap.add_argument("--depth", type=float, default=120.0)
+    ap.add_argument("--density", type=float, default=9000.0)
+    ap.add_argument("--hang-min", type=float, default=20.0)
+    ap.add_argument("--stall-min", type=float, default=10.0)
+    ap.add_argument("--deadline-min", type=float, default=300.0)
+    ap.add_argument("--port", type=int, default=8795)
+    a = ap.parse_args()
+
+    out = Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    proof = Path(a.proof).resolve()
+    deadline = T0 + a.deadline_min * 60
+    runs = json.loads(a.runs)
+    for i, r in enumerate(runs):
+        r.update(index=i + 1, of=len(runs), workers=int(r.get("workers") or 0), hold=float(r.get("hold") or 0),
+                 rig=float(r.get("rig") or 0))
+    cands = []
+    for c in a.work:
+        try:
+            Path(c).mkdir(parents=True, exist_ok=True)
+            cands.append((psutil.disk_usage(c).free, c))
+        except OSError as e:
+            say(f"work folder {c} not usable: {e}")
+    work = Path(max(cands)[1]).resolve()
+    for free, c in cands:
+        say(f"work candidate {c}: {free / GB:.1f} GB free")
+    say(f"work folder: {work}; CPU {cpu_model()}; runs: {[r['name'] for r in runs]}")
+
+    # 1. the synthetic shaft, once for every run of this job
+    gen: dict = {}
+    laz = work / "synthetic_shaft.laz"
+    sampler = Sampler(out / "samples-gen.csv")
+    sampler.t.start()
+    sampler.set("gen")
+    t = time.time()
+    try:
+        genp = subprocess.Popen([shutil.which("uv") or "uv", "run", "--frozen", "--no-dev", "python",
+                                 str(proof / "gen.py"), str(laz), str(a.depth), str(a.density)],
+                                cwd=Path(runs[0]["src"]).resolve(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace")
+        sampler.root_pid = genp.pid
+        gen_out = genp.communicate()[0]
+        (out / "gen.log").write_text(gen_out, encoding="utf-8")
+        if genp.returncode != 0:
+            raise RuntimeError(f"generation failed (exit {genp.returncode}): {gen_out[-2000:]}")
+        got = json.loads(next(line for line in gen_out.splitlines() if line.startswith("GEN "))[4:])
+        gen.update(points=got["points"], gen_seconds=got["seconds"], laz_bytes=laz.stat().st_size,
+                   laz_sha256=sha_file(laz), truth_sha256=sha_file(Path(f"{laz}.truth.json")))
+    except Exception as e:                              # noqa: BLE001
+        mem = sampler.close()
+        err = {"leg": a.leg, "outcome": "error", "error": f"generation: {e}", "memory": mem}
+        (out / "summary.json").write_text(json.dumps(err, indent=1, default=str), encoding="utf-8")
+        say(f"ERROR: generation: {e}")
+        return 1
+    mem = sampler.close()
+    gen["stage"] = {"observed_s": round(time.time() - t, 1), "app_seconds": got["seconds"],
+                    "peak_tree_ws": (mem["peaks"].get("tree_ws") or {}).get("value")}
+    say(f"generated {gen['points']:,} points in {got['seconds']} s: {laz} {gen['laz_bytes'] / GB:.2f} GB, "
+        f"sha256 {gen['laz_sha256']}")
+
+    # 2-5. each run in turn, on this machine and this scan
+    worst = 0
+    for r in runs:
+        sub = out if len(runs) == 1 else out / f"{r['index']}-{r['name']}"
+        s = run_one(a, r, laz, gen, work, sub, proof, deadline, a.port + r["index"])
+        worst = max(worst, 1 if s["outcome"] == "error" else 0)
+    return worst
 
 
 if __name__ == "__main__":
