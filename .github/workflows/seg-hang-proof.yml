@@ -1,0 +1,150 @@
+name: seg-hang-proof
+# Manual: does segmentation stall on Windows at a given source ref? Each leg generates a large synthetic shaft on its
+# runner with that ref's own generator (no client data), starts the app's own server on a fresh workspace, drives it
+# through its HTTP API (import, the four automatic steps, layout confirmed, segmentation), samples the server's process
+# tree and the system's memory every 2 s, records each stage's time, calls a stage whose progress has not moved for
+# hang_min minutes a hang (py-spy dumps, the app's own stall stack from its log), and digests segmentation's outputs.
+# The last job compares the legs: inputs, times, memory, outcome, and every output file equal or not.
+# A leg is REF@OS[@WORKERS[@HOLD_S]]: OS windows | linux (or a runner label); WORKERS 0 = the app's default (half the
+# cores); HOLD_S > 0: from segmentation on, every new worker process waits that long before it reads its start data
+# (.github/seg-hang-proof/hold/sitecustomize.py), as security software holding new processes would make it.
+# A push to this branch runs nothing but the plan job (it only registers the workflow).
+on:
+  push:
+    branches: [proof/win-seg-hang]
+  workflow_dispatch:
+    inputs:
+      legs: { description: "space separated REF@OS[@WORKERS[@HOLD_S]]", default: "v0.3.19@windows v0.3.20@windows v0.3.20@linux" }
+      depth_m: { description: "synthetic shaft depth, m", default: "120" }
+      density: { description: "points per m2 of surface", default: "9000" }
+      hang_min: { description: "a stage whose progress has not moved for this long is a hang", default: "20" }
+      stall_min: { description: "the app's jobs.stall_minutes (its own stack dump)", default: "10" }
+      deadline_min: { description: "the harness stops and records by then", default: "300" }
+      note: { description: "a word for the run's name", default: "" }
+
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('seg-hang-proof {0} | {1} m x {2} | {3}', inputs.legs, inputs.depth_m, inputs.density, inputs.note) || 'seg-hang-proof (registered; nothing run)' }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
+  SOURCE_REPO: Saif0089/delta_scan_shaft_analyser
+  UV_PYTHON_PREFERENCE: only-managed   # as the launcher sets it: uv's own Python 3.12, as on a client's machine
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      legs: ${{ steps.p.outputs.legs }}
+      any: ${{ steps.p.outputs.any }}
+    steps:
+      - id: p
+        env:
+          LEGS: ${{ github.event_name == 'workflow_dispatch' && inputs.legs || '' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          legs, names = [], set()
+          for tok in os.environ.get("LEGS", "").split():
+              parts = tok.split("@") + ["", "", ""]
+              ref, osn = parts[0], parts[1] or "windows"
+              workers, hold = int(parts[2] or 0), int(parts[3] or 0)
+              runner = {"windows": "windows-latest", "linux": "ubuntu-latest"}.get(osn, osn)
+              name = f"{ref}-{osn}-w{workers or 'def'}" + (f"-hold{hold}" if hold else "")
+              base, i = name, 2
+              while name in names:
+                  name, i = f"{base}-{i}", i + 1
+              names.add(name)
+              legs.append({"ref": ref, "os": runner, "workers": workers, "hold": hold, "name": name})
+          print(json.dumps(legs, indent=1))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"legs={json.dumps(legs)}\n")
+              f.write(f"any={'true' if legs else 'false'}\n")
+          PY
+
+  leg:
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.legs) }}
+    steps:
+      - name: The machine
+        shell: bash
+        run: |
+          echo "cpus: $(nproc 2>/dev/null || echo "$NUMBER_OF_PROCESSORS")"
+          df -h || true
+          if [ "$RUNNER_OS" = Linux ]; then free -m; swapon --show || true; cat /proc/meminfo | head -5; fi
+      - name: The machine (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize | Out-String -Width 200
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory, AutomaticManagedPagefile, NumberOfLogicalProcessors | Format-List
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, TotalVirtualMemorySize, FreeVirtualMemory, SizeStoredInPagingFiles | Format-List
+          Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage | Format-List
+          Get-CimInstance Win32_PageFileSetting | Select-Object Name, InitialSize, MaximumSize | Format-List
+          try { Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled | Format-List } catch { "Defender status: $_" }
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: .github/seg-hang-proof, path: proof, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.SOURCE_REPO }}", ref: "${{ matrix.ref }}", token: "${{ secrets.SOURCE_TOKEN }}", path: src, persist-credentials: false }
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: true, cache-dependency-glob: src/backend/uv.lock }
+      - name: The app's environment (uv sync, as the launcher does)
+        working-directory: src/backend
+        shell: bash
+        run: |
+          git -C .. log -1 --format='source %H %s'
+          uv sync --python 3.12 --frozen --no-dev
+          uv run --frozen --no-dev python -c "import sys, numpy, scipy; print(sys.version); print('numpy', numpy.__version__, 'scipy', scipy.__version__)"
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: The harness's own Python (psutil, py-spy)
+        shell: bash
+        run: |
+          python -m pip install --quiet psutil py-spy
+          python -c "import psutil; print('psutil', psutil.__version__)"; py-spy --version
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo sysctl -w kernel.yama.ptrace_scope=0
+            sudo mkdir -p /mnt/proof && sudo chown "$(id -u):$(id -g)" /mnt/proof || true
+          fi
+      - name: Run (${{ matrix.ref }}, workers ${{ matrix.workers }}, hold ${{ matrix.hold }} s)
+        shell: bash
+        timeout-minutes: 318
+        env:
+          DEPTH: ${{ inputs.depth_m }}
+          DENSITY: ${{ inputs.density }}
+          HANG: ${{ inputs.hang_min }}
+          STALL: ${{ inputs.stall_min }}
+          DEADLINE: ${{ inputs.deadline_min }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then WORK="D:/proof C:/proof"; else WORK="/mnt/proof $HOME/proof"; fi
+          python proof/.github/seg-hang-proof/harness.py --src src/backend --proof proof/.github/seg-hang-proof \
+            --work $WORK --out "out/${{ matrix.name }}" --leg "${{ matrix.name }}" --ref "${{ matrix.ref }}" \
+            --depth "$DEPTH" --density "$DENSITY" --workers "${{ matrix.workers }}" --hold-s "${{ matrix.hold }}" \
+            --hang-min "$HANG" --stall-min "$STALL" --deadline-min "$DEADLINE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "proof-${{ matrix.name }}", path: "out/${{ matrix.name }}", retention-days: 30, if-no-files-found: warn }
+
+  compare:
+    needs: [plan, leg]
+    if: always() && needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: .github/seg-hang-proof, persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "proof-*", path: legs }
+      - name: Compare the legs
+        run: python3 -I .github/seg-hang-proof/compare.py legs
+      - uses: actions/upload-artifact@v4
+        with: { name: "comparison", path: legs/comparison.json, if-no-files-found: warn }
