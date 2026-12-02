@@ -48,7 +48,15 @@ FIRST = ["ingest", "audit", "layout", "qc"]
 # JSON keys whose values are when or how long something ran, or which build made it: never a result. Stripped (at any depth)
 # before a JSON output is hashed, and every path stripped is listed in the digests.
 STRIP_KEYS = {"seconds", "started", "finished", "elapsed", "elapsed_s", "created", "updated", "version", "app_version",
-              "stamp", "mtime", "mtime_ns", "timestamp", "took_s", "duration_s", "time_s"}
+              "stamp", "mtime", "mtime_ns", "timestamp", "took_s", "duration_s", "time_s", "ingest_seconds"}
+# the steps' own outputs before segmentation (stages.py `outputs` of ingest, audit, layout, qc), digested when qc has
+# finished, so that a difference in segment's outputs can be traced to its inputs; the store's slabs as one set
+UPSTREAM = ["store/manifest.json", "audit.json", "frame.json", "state.pkl", "rig.npz", "rig_points.npz", "layout.json",
+            "maps.npz", "sections.npz", "qc.json", "qc_windows.json"]
+# kept whole in the artifact (small numeric files) so that the comparison can say by how much two legs differ
+KEEP = ["profiles.npz", "frame.json", "layout.json", "maps.npz", "sections.npz", "audit.json", "qc.json", "segment.json",
+        "labels/summary.json", "rig_points.npz"]
+KEEP_MAX = 64 << 20
 # npz members that hold the stamps (mtimes and sizes) of the files a cache was made from: facestrip.py's face_strips.npz
 STRIP_NPZ = {"stamp.npy"}
 
@@ -312,6 +320,33 @@ def digest(p: Path, roots: list[str], keep_json: Path | None) -> dict:
         all_h = hashlib.sha256(json.dumps(members, sort_keys=True).encode()).hexdigest()
         return {"kind": "npz", "sha256": all_h, "raw_sha256": sha_file(p), "members": members, "left_out": left}
     return {"kind": "bytes", "sha256": sha_file(p)}
+
+
+def upstream(scan_dir: Path, roots: list[str], out: Path) -> dict:
+    """Digests of the steps' outputs before segmentation, and of the store's slabs as one set."""
+    got = {}
+    for rel in UPSTREAM:
+        p = scan_dir / rel
+        if p.is_file():
+            keep = out / "canonical-upstream" / rel if p.suffix == ".json" else None
+            got[rel] = digest(p, roots, keep)
+    slabs = sorted((scan_dir / "store" / "slabs").glob("*.bin"))
+    lst = [(p.name, sha_file(p)) for p in slabs]
+    got["store/slabs/*.bin"] = {"kind": "bin-set", "files": len(lst),
+                                "sha256": hashlib.sha256(json.dumps(lst).encode()).hexdigest()}
+    return got
+
+
+def keep_files(scan_dir: Path, out: Path) -> list[str]:
+    kept = []
+    for rel in KEEP:
+        p = scan_dir / rel
+        if p.is_file() and p.stat().st_size <= KEEP_MAX:
+            dst = out / "kept" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+            kept.append(rel)
+    return kept
 
 
 def snapshot(root: Path) -> dict:
@@ -604,6 +639,10 @@ def main() -> int:
             say(f"correction check: {qc}")
             if qc == "RED":
                 raise StageFailed("correction check RED on the synthetic shaft: segmentation not started")
+            roots = sorted({str(ws), str(ws.resolve()), str(ws).replace("\\", "/"), str(work), str(laz)}, key=len,
+                           reverse=True)
+            s["upstream"] = upstream(scan_dir, roots, out)
+            say("upstream digests: " + ", ".join(k + " " + v["sha256"][:10] for k, v in s["upstream"].items()))
             if a.rig_frac > 0:
                 r = subprocess.run([uv, "run", "--frozen", "--no-dev", "python", str(proof / "inflate.py"), str(scan_dir),
                                     str(a.rig_frac)], cwd=src, capture_output=True, text=True, encoding="utf-8",
@@ -669,8 +708,6 @@ def main() -> int:
             after = snapshot(scan_dir)
             changed = sorted(k for k, v in after.items() if before.get(k) != v and not k.startswith("store/"))
             seg_outputs = {"segment.json", "labels/summary.json", "profiles.npz", "face_strips.npz"}
-            roots = sorted({str(ws), str(ws.resolve()), str(ws).replace("\\", "/"), str(work), str(laz)}, key=len,
-                           reverse=True)
             digests, others = {}, {}
             for rel in changed:
                 p = scan_dir / rel
@@ -693,6 +730,8 @@ def main() -> int:
             (out / "digests.json").write_text(json.dumps({"segment": digests, "other": others}, indent=1),
                                               encoding="utf-8")
             say(f"digests of {len(digests)} segment output files ({len(others)} other files changed during segment)")
+        if before is not None:
+            s["kept"] = keep_files(scan_dir, out)
         try:
             r = subprocess.run([shutil.which("uv") or "uv", "run", "--frozen", "--no-dev", "python",
                                 str(proof / "ctxprobe.py"), str(scan_dir)], cwd=src, capture_output=True, text=True,

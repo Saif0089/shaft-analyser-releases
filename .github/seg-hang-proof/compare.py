@@ -42,63 +42,132 @@ def jdiff(a, b, path="", out=None, limit=12):
 
 
 def _outputs(done: list, lines: list, comp: dict) -> None:
-    if len(done) >= 2:
-        files = sorted(set().union(*[set(s["digests"]) for s in done]))
-        lines += ["| file | " + " | ".join(s["leg"] for s in done) + " | equal |",
-                  "|" + "---|" * (len(done) + 2)]
-        for f in files:
-            groups: dict = {}
-            for s in done:
-                groups.setdefault((s["digests"].get(f) or {}).get("sha256"), []).append(s["leg"])
-            letters = {h: chr(65 + i) for i, h in enumerate(groups)}
-            row = [letters[(s["digests"].get(f) or {}).get("sha256")] if (s["digests"].get(f) or {}).get("sha256") else "missing"
-                   for s in done]
-            eq = len(groups) == 1
-            comp["files"][f] = {"equal": eq, "groups": {letters[h]: v for h, v in groups.items()}}
-            lines.append(f"| {f} | " + " | ".join(row) + f" | {'yes' if eq else 'NO'} |")
-            if not eq:
-                ref = done[0]
-                for s in done[1:]:
-                    da, db = ref["digests"].get(f) or {}, s["digests"].get(f) or {}
-                    if da.get("sha256") == db.get("sha256"):
-                        continue
-                    why = []
-                    if da.get("kind") == "json":
-                        pa, pb = ref["_dir"] / "canonical" / f, s["_dir"] / "canonical" / f
-                        if pa.exists() and pb.exists():
-                            why = jdiff(json.loads(pa.read_text()), json.loads(pb.read_text()))
-                    elif da.get("kind") == "npz":
-                        ma, mb = da.get("members", {}), db.get("members", {})
-                        why = [m for m in sorted(set(ma) | set(mb)) if ma.get(m) != mb.get(m)][:20]
-                        why = [f"{len([m for m in set(ma) | set(mb) if ma.get(m) != mb.get(m)])} members differ: "
-                               + ", ".join(why)]
-                    elif da.get("kind") == "npy-set":
-                        kind = f.rsplit("_", 1)[-1]
-                        fa = {k: v["sha256"] for k, v in ref["_digests"].get("segment", {}).items()
-                              if k.startswith("labels/") and k.endswith("_" + kind)}
-                        fb = {k: v["sha256"] for k, v in s["_digests"].get("segment", {}).items()
-                              if k.startswith("labels/") and k.endswith("_" + kind)}
-                        diff = sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
-                        why = [f"{len(diff)} of {len(set(fa) | set(fb))} slab files differ: " + ", ".join(diff[:12])]
-                    comp["files"][f].setdefault("why", {})[f"{ref['leg']} vs {s['leg']}"] = why
-                    lines.append(f"|  ↳ {ref['leg']} vs {s['leg']} | " + "; ".join(why)[:900].replace("|", "/")
-                                 + " |" + " |" * len(done))
-        lines.append("")
-        stripped = {}
-        for s in done:
-            for f, d in s["digests"].items():
+    if len(done) < 2:
+        lines.append("(one leg: nothing to compare)")
+        return
+    lines += ["Inputs of segmentation (the steps' outputs when qc had finished):", ""]
+    table(done, "upstream", lines, comp.setdefault("upstream", {}), "canonical-upstream")
+    lines += ["Segmentation's outputs:", ""]
+    table(done, "digests", lines, comp.setdefault("files", {}), "canonical")
+    stripped = {}
+    for s in done:
+        for key in ("upstream", "digests"):
+            for f, d in (s.get(key) or {}).items():
                 for k, n in (d.get("stripped") or {}).items():
                     stripped.setdefault(f, {}).setdefault(k, n)
                 if d.get("left_out"):
                     stripped.setdefault(f, {})["npz members left out"] = d["left_out"]
-        lines.append("Stripped before hashing (JSON keys by path, count; npz members): " + json.dumps(stripped))
-        others = {}
+    lines.append("Stripped before hashing (JSON keys by path, count; npz members): " + json.dumps(stripped))
+    others = {}
+    for s in done:
+        for f in s.get("other_changed") or {}:
+            others.setdefault(f, []).append(s["leg"])
+    if others:
+        lines.append("")
+        lines.append(f"Other files changed during segment (not its outputs; not compared): {sorted(others)[:30]}")
+    lines.append("")
+
+
+def jnum(a, b, acc=None):
+    """Over two JSON trees: (differing leaves, max |diff| of numeric leaves, max relative diff, non-numeric differences)."""
+    acc = acc if acc is not None else {"n": 0, "abs": 0.0, "rel": 0.0, "other": 0}
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in set(a) | set(b):
+            if k in a and k in b:
+                jnum(a[k], b[k], acc)
+            else:
+                acc["n"] += 1
+                acc["other"] += 1
+    elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for x, y in zip(a, b):
+            jnum(x, y, acc)
+    elif a != b:
+        acc["n"] += 1
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+            d = abs(b - a)
+            acc["abs"] = max(acc["abs"], d)
+            acc["rel"] = max(acc["rel"], d / max(abs(a), abs(b), 1e-300))
+        else:
+            acc["other"] += 1
+    return acc
+
+
+def npz_diff(pa: Path, pb: Path, members: list) -> list:
+    """For each differing member: shape, elements differing, max |diff|, max relative diff, NaN pattern equal."""
+    try:
+        import numpy as np
+    except ImportError:
+        return ["(numpy not installed: no magnitudes)"]
+    out = []
+    with np.load(pa, allow_pickle=False) as A, np.load(pb, allow_pickle=False) as B:
+        for m in members:
+            k = m[:-4] if m.endswith(".npy") else m
+            if k not in A.files or k not in B.files:
+                out.append(f"{k}: only in one")
+                continue
+            a, b = A[k], B[k]
+            if a.shape != b.shape or a.dtype != b.dtype:
+                out.append(f"{k}: {a.dtype}{a.shape} vs {b.dtype}{b.shape}")
+                continue
+            if a.dtype.kind in "fc":
+                na, nb = np.isnan(a), np.isnan(b)
+                ok = ~na & ~nb
+                d = np.abs(a[ok].astype(np.float64) - b[ok].astype(np.float64))
+                rel = d / np.maximum(np.maximum(np.abs(a[ok]), np.abs(b[ok])), 1e-300)
+                out.append(f"{k}: {int((d > 0).sum())} of {a.size} differ, max |d| {d.max() if d.size else 0:.3g}, "
+                           f"max rel {rel.max() if rel.size else 0:.3g}, NaN pattern {'equal' if (na == nb).all() else 'DIFFERS'}")
+            else:
+                out.append(f"{k}: {int((a != b).sum())} of {a.size} differ")
+    return out
+
+
+def table(done: list, key: str, lines: list, comp: dict, kept_dir: str) -> None:
+    files = sorted(set().union(*[set(s.get(key) or {}) for s in done]))
+    lines += ["| file | " + " | ".join(s["leg"] for s in done) + " | equal |", "|" + "---|" * (len(done) + 2)]
+    for f in files:
+        groups: dict = {}
         for s in done:
-            for f in s.get("other_changed") or {}:
-                others.setdefault(f, []).append(s["leg"])
-        if others:
-            lines.append("")
-            lines.append(f"Other files changed during segment (not its outputs; not compared): {sorted(others)[:30]}")
+            groups.setdefault(((s.get(key) or {}).get(f) or {}).get("sha256"), []).append(s["leg"])
+        letters = {h: chr(65 + i) for i, h in enumerate(groups)}
+        row = [letters[((s.get(key) or {}).get(f) or {}).get("sha256")] for s in done]
+        eq = len(groups) == 1
+        comp[f] = {"equal": eq, "groups": {letters[h]: v for h, v in groups.items()}}
+        lines.append(f"| {f} | " + " | ".join(row) + f" | {'yes' if eq else 'NO'} |")
+        if eq:
+            continue
+        ref = done[0]
+        for s in done[1:]:
+            da, db = (ref.get(key) or {}).get(f) or {}, (s.get(key) or {}).get(f) or {}
+            if da.get("sha256") == db.get("sha256"):
+                continue
+            why = []
+            if da.get("kind") == "json":
+                for sub in (kept_dir, "kept"):
+                    pa, pb = ref["_dir"] / sub / f, s["_dir"] / sub / f
+                    if pa.exists() and pb.exists():
+                        ja, jb = json.loads(pa.read_text()), json.loads(pb.read_text())
+                        acc = jnum(ja, jb)
+                        why = [f"{acc['n']} leaves differ ({acc['other']} not numeric), max |d| {acc['abs']:.3g}, "
+                               f"max rel {acc['rel']:.3g}"] + jdiff(ja, jb, limit=4)
+                        break
+            elif da.get("kind") == "npz":
+                ma, mb = da.get("members", {}), db.get("members", {})
+                diff = [m for m in sorted(set(ma) | set(mb)) if ma.get(m) != mb.get(m)]
+                pa, pb = ref["_dir"] / "kept" / f, s["_dir"] / "kept" / f
+                why = [f"{len(diff)} of {len(set(ma) | set(mb))} members differ"]
+                why += npz_diff(pa, pb, diff[:12]) if pa.exists() and pb.exists() else diff[:12]
+            elif da.get("kind") == "npy-set":
+                kind = f.rsplit("_", 1)[-1]
+                fa = {k: v["sha256"] for k, v in ref["_digests"].get("segment", {}).items()
+                      if k.startswith("labels/") and k.endswith("_" + kind)}
+                fb = {k: v["sha256"] for k, v in s["_digests"].get("segment", {}).items()
+                      if k.startswith("labels/") and k.endswith("_" + kind)}
+                diff = sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
+                why = [f"{len(diff)} of {len(set(fa) | set(fb))} slab files differ: " + ", ".join(diff[:12])]
+            comp[f].setdefault("why", {})[f"{ref['leg']} vs {s['leg']}"] = why
+            lines.append(f"|  ↳ {ref['leg']} vs {s['leg']} | " + "; ".join(why)[:1200].replace("|", "/")
+                         + " |" + " |" * len(done))
+    lines.append("")
 
 
 def main() -> int:
