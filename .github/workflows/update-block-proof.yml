@@ -72,8 +72,7 @@ jobs:
         run: |
           $root = Join-Path $env:USERPROFILE "ShaftAnalyser"
           $sa = Join-Path $root "shaft-analyser.exe"
-          $latest = (Invoke-WebRequest -Uri https://github.com/Saif0089/shaft-analyser-releases/releases/latest -MaximumRedirection 0 -SkipHttpErrorCheck).Headers.Location
-          "latest: $latest"
+          try { $r = Invoke-WebRequest -Uri https://github.com/Saif0089/shaft-analyser-releases/releases/latest -UseBasicParsing; "latest: $($r.BaseResponse.RequestMessage.RequestUri)" } catch { "latest: $_" }
           for ($i = 1; $i -le 3; $i++) {
             "---- try $i"
             $out = & $sa update 2>&1 | Out-String
