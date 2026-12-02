@@ -1,7 +1,7 @@
 name: linux-suite
 # Manual: the whole backend pytest suite on Ubuntu runners at a given ref of the private source repository, split by
-# file over 1-4 runners (each: pytest -n auto --dist loadgroup on the runner's four cores). Takes the load off the
-# Mac. Source arrives exactly as in windows-check.yml: actions/checkout of SOURCE_REPO at `ref` with SOURCE_TOKEN
+# file over 1-4 runners (each: pytest -n auto --dist loadgroup on the runner's four cores).
+# Source arrives exactly as in windows-check.yml: actions/checkout of SOURCE_REPO at `ref` with SOURCE_TOKEN
 # (the source repository is private; nothing of it is ever pushed here). Builds nothing, publishes nothing, has no
 # release permissions: contents: read.
 # To go in .github/workflows/ on this repository's default branch (main): GitHub offers workflow_dispatch only for a
