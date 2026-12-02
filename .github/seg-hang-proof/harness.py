@@ -115,6 +115,21 @@ def mem_of(p: psutil.Process) -> tuple[int, int]:
 GB = 1 << 30
 
 
+def cpu_model() -> str:
+    """The CPU's name: floating-point results can differ in their last bits between CPU models (SIMD paths)."""
+    try:
+        if WIN:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except Exception:                                   # noqa: BLE001
+        pass
+    return platform.processor()
+
+
 class Sampler:
     """Every `every` s: the tree's memory and the system's, kept in a CSV, peaks with the stage they happened in."""
 
@@ -570,7 +585,7 @@ def main() -> int:
     vm, sw = psutil.virtual_memory(), psutil.swap_memory()
     ct, cl = commit()
     s: dict = {"leg": a.leg, "ref": a.ref, "os": f"{platform.system()} {platform.release()} ({platform.version()})",
-               "platform": sys.platform, "cpus": os.cpu_count(), "workers": a.workers, "hold_s": a.hold_s, "rig_frac": a.rig_frac,
+               "platform": sys.platform, "cpus": os.cpu_count(), "cpu_model": cpu_model(), "workers": a.workers, "hold_s": a.hold_s, "rig_frac": a.rig_frac,
                "depth_m": a.depth, "density": a.density, "hang_min": a.hang_min, "stall_min": a.stall_min,
                "ram_total": vm.total, "swap_total": sw.total, "commit_limit_start": cl, "commit_start": ct,
                "work": str(work), "work_free_start": psutil.disk_usage(str(work)).free, "outcome": "error",

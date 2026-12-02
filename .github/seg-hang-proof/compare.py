@@ -211,7 +211,7 @@ def main() -> int:
     lines.append("Inputs: " + "; ".join(f"LAZ {str(k)[:16]}: {', '.join(v)}" for k, v in by_laz.items()))
     lines.append("")
     for s in legs:
-        extra = []
+        extra = [f"CPU {s.get('cpu_model', '?')}"]
         if s.get("hold"):
             extra.append(f"hold fired: {s['hold']}")
         if s.get("pool_warnings"):

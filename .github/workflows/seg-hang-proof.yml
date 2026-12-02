@@ -110,7 +110,7 @@ jobs:
         run: |
           git -C .. log -1 --format='source %H %s'
           uv sync --python 3.12 --frozen --no-dev
-          uv run --frozen --no-dev python -c "import sys, numpy, scipy; print(sys.version); print('numpy', numpy.__version__, 'scipy', scipy.__version__)"
+          uv run --frozen --no-dev python -c "import sys, numpy, scipy; print(sys.version); print('numpy', numpy.__version__, 'scipy', scipy.__version__); numpy.show_runtime()"
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: The harness's own Python (psutil, py-spy)
