@@ -1,21 +1,75 @@
 name: windows-check
 # Manual: run backend tests on a Windows runner at a given ref of the source repository (exports, file handling),
 # because the release's Windows verify only installs, self-checks and serves the app.
+# shards > 0: the whole suite, split by file over that many runners, each running pytest -n auto --dist loadgroup on its
+# four cores (tests/conftest.py's SERIAL_MODULES stay whole in one file, so they stay on one worker); `tests` is then
+# not used and `extra` carries more pytest options. shards 0 (default): as before, `tests` is the pytest arguments.
 on:
   workflow_dispatch:
     inputs:
       ref: { description: "source ref", default: "main" }
-      tests: { description: "pytest arguments", default: "tests/test_exports.py -v -x" }
+      tests: { description: "pytest arguments (shards 0 only)", default: "tests/test_exports.py -v -x" }
+      shards: { description: "0: one runner, `tests` as given. 1-4: the whole suite over that many runners, -n auto", default: "0" }
+      extra: { description: "shards 1-4: more pytest options (e.g. --durations=40)", default: "" }
 env:
   SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
   SOURCE_REPO: Saif0089/delta_scan_shaft_analyser
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+    steps:
+      - id: p
+        env: { SHARDS: "${{ inputs.shards }}" }
+        run: |
+          case "$SHARDS" in 0|"") echo 'shards=[0]' >> "$GITHUB_OUTPUT";; 1|2|3|4) echo "shards=[$(seq -s, 1 "$SHARDS")]" >> "$GITHUB_OUTPUT";; *) echo "shards must be 0-4"; exit 1;; esac
   check:
+    needs: plan
+    name: check (${{ matrix.shard }}/${{ inputs.shards }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
         with: { repository: "${{ env.SOURCE_REPO }}", ref: "${{ inputs.ref }}", token: "${{ secrets.SOURCE_TOKEN }}" }
       - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: true, cache-dependency-glob: backend/uv.lock }
       - name: Backend tests on Windows
         working-directory: backend
-        run: uv sync --python 3.12 --frozen; uv run pytest ${{ inputs.tests }}
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+          TESTS: ${{ inputs.tests }}
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          uv sync --python 3.12 --frozen
+          if [ "$SHARDS" = 0 ]; then
+            uv run pytest $TESTS
+          else
+            files=$(uv run python - "$SHARD" "$SHARDS" <<'PY'
+          import pathlib, re, sys
+          k, n = int(sys.argv[1]), int(sys.argv[2])
+          root = pathlib.Path("tests")
+          slow = {}
+          for line in (root / "slow_tests.txt").read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if line and not line.startswith("#"):
+                  mod = line.split("::")[0]
+                  slow[mod] = slow.get(mod, 0) + (9 if "::" in line else 230)
+          weight = {}
+          for f in sorted(root.glob("test_*.py")):
+              text = f.read_text(encoding="utf-8", errors="replace")
+              weight[f.as_posix()] = len(re.findall(r"^\s*(?:async\s+)?def test_", text, re.M)) + slow.get(f.as_posix(), 0)
+          bins = [[0, []] for _ in range(n)]
+          for f in sorted(weight, key=lambda f: (-weight[f], f)):
+              b = min(bins, key=lambda b: b[0]); b[0] += weight[f]; b[1].append(f)
+          print(" ".join(sorted(bins[k - 1][1])))
+          PY
+            )
+            echo "shard $SHARD of $SHARDS: $(echo $files | wc -w) files"
+            uv run pytest $files -q -n auto --dist loadgroup -p no:cacheprovider $EXTRA
+          fi

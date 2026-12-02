@@ -1,0 +1,82 @@
+name: linux-suite
+# Manual: the whole backend pytest suite on Ubuntu runners at a given ref of the private source repository, split by
+# file over 1-4 runners (each: pytest -n auto --dist loadgroup on the runner's four cores). Takes the load off the
+# Mac. Source arrives exactly as in windows-check.yml: actions/checkout of SOURCE_REPO at `ref` with SOURCE_TOKEN
+# (the source repository is private; nothing of it is ever pushed here). Builds nothing, publishes nothing, has no
+# release permissions: contents: read.
+# To go in .github/workflows/ on this repository's default branch (main): GitHub offers workflow_dispatch only for a
+# workflow file that exists on the default branch. (`gh workflow run linux-suite.yml --ref <other>` can also run a
+# copy that is on another branch of this repository, but only once the file is on main for the first time.)
+on:
+  workflow_dispatch:
+    inputs:
+      ref: { description: "source ref (branch, tag or commit of the source repository)", default: "main" }
+      shards: { description: "runners to split the suite over (1-4)", default: "2" }
+      extra: { description: "more pytest options (e.g. -m 'not slow', -k name, --durations=40)", default: "" }
+run-name: linux-suite ${{ inputs.ref }} (${{ inputs.shards }} shards)
+permissions:
+  contents: read
+env:
+  SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
+  SOURCE_REPO: Saif0089/delta_scan_shaft_analyser
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+    steps:
+      - id: p
+        env: { SHARDS: "${{ inputs.shards }}" }
+        run: |
+          case "$SHARDS" in 1|2|3|4) echo "shards=[$(seq -s, 1 "$SHARDS")]" >> "$GITHUB_OUTPUT";; *) echo "shards must be 1-4"; exit 1;; esac
+  suite:
+    needs: plan
+    name: suite (${{ matrix.shard }}/${{ inputs.shards }})
+    runs-on: ubuntu-latest        # 4 vCPU, 16 GB on a public repository
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false             # every shard reports, so one failure does not hide another
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.SOURCE_REPO }}", ref: "${{ inputs.ref }}", token: "${{ secrets.SOURCE_TOKEN }}", persist-credentials: false }
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: true, cache-dependency-glob: backend/uv.lock }
+      - name: Backend suite, shard ${{ matrix.shard }} of ${{ inputs.shards }}
+        working-directory: backend
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          uv sync --python 3.12 --frozen
+          files=$(uv run python - "$SHARD" "$SHARDS" <<'PY'
+          import pathlib, re, sys
+          k, n = int(sys.argv[1]), int(sys.argv[2])
+          root = pathlib.Path("tests")
+          slow = {}
+          for line in (root / "slow_tests.txt").read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if line and not line.startswith("#"):
+                  mod = line.split("::")[0]
+                  slow[mod] = slow.get(mod, 0) + (9 if "::" in line else 230)
+          weight = {}
+          for f in sorted(root.glob("test_*.py")):
+              text = f.read_text(encoding="utf-8", errors="replace")
+              weight[f.as_posix()] = len(re.findall(r"^\s*(?:async\s+)?def test_", text, re.M)) + slow.get(f.as_posix(), 0)
+          bins = [[0, []] for _ in range(n)]
+          for f in sorted(weight, key=lambda f: (-weight[f], f)):
+              b = min(bins, key=lambda b: b[0]); b[0] += weight[f]; b[1].append(f)
+          print(" ".join(sorted(bins[k - 1][1])))
+          PY
+          )
+          echo "shard $SHARD of $SHARDS: $(echo $files | wc -w) files"
+          uv run pytest $files -q -n auto --dist loadgroup -p no:cacheprovider $EXTRA
+  all:
+    # one line for the whole suite: red if any shard is
+    needs: suite
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.suite.result }}" = success
