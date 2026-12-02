@@ -1,0 +1,103 @@
+name: update-block-proof
+# Manual: does Windows' own security software refuse the update from v0.3.19 to v0.3.20 the way a client's PC did
+# ("open ...\updates\staged\app\backend\src\shaft\audit\track.py: Access is denied", the same file on every try)?
+# Each leg installs the released v0.3.19 on a clean runner with its own one-line command (by name, not started), then
+# runs that release's own launcher `update`, which downloads the latest release from github.com and stages it through
+# updates\staged exactly as the client's launcher does, three times. Defender's real-time protection is on or off as the
+# leg asks (GitHub's images ship it off); its detections and its operational log are printed after the tries.
+# Only released files and GitHub's runners are involved: no client data.
+on:
+  push:
+    branches: [proof/win-seg-hang]
+    paths: [.github/workflows/update-block-proof.yml]
+  workflow_dispatch:
+    inputs:
+      from: { description: "the released version installed first", default: "v0.3.19" }
+
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('update-block-proof from {0}', inputs.from) || 'update-block-proof (registered; nothing run)' }}
+
+permissions:
+  contents: read
+
+env:
+  SHAFT_REPORTS: "0"   # no run here ever sends an error report or a log line (the app reports by default)
+
+jobs:
+  leg:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        defender: [off, on, on-cloud-high]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      FROM: ${{ inputs.from }}
+      SHAFT_NO_START: "1"
+      SHAFT_AUTO_UPDATE: "0"
+      SHAFT_NOTIFY: "0"
+    steps:
+      - name: Defender as the leg asks
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.defender }}
+        run: |
+          Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, AMProductVersion, AntivirusSignatureVersion | Format-List
+          if ($env:MODE -ne "off") {
+            $p = Get-MpPreference
+            if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+            if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
+            if ($p.ExclusionExtension) { Remove-MpPreference -ExclusionExtension $p.ExclusionExtension }
+            Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false
+            if ($env:MODE -eq "on-cloud-high") {
+              Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples -CloudBlockLevel High -CloudExtendedTimeout 50 -PUAProtection Enabled
+            }
+            try { Update-MpSignature -ErrorAction Stop } catch { "signature update: $_" }
+            Start-Sleep -Seconds 10
+            Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled, AntivirusSignatureVersion | Format-List
+            $q = Get-MpPreference
+            "MAPSReporting=$($q.MAPSReporting) CloudBlockLevel=$($q.CloudBlockLevel) PUAProtection=$($q.PUAProtection) ExclusionPath=$($q.ExclusionPath -join ';')"
+            if (-not (Get-MpComputerStatus).RealTimeProtectionEnabled) { "real-time protection could not be turned on"; exit 1 }
+          }
+      - name: Install the released ${{ inputs.from }} with its one-line command (by name, not started)
+        shell: powershell
+        run: |
+          $line = '$env:SHAFT_VERSION="{0}"; irm https://github.com/Saif0089/shaft-analyser-releases/releases/download/{0}/install.ps1 | iex' -f $env:FROM
+          Write-Host "> $line"
+          Invoke-Expression $line
+          $sa = Join-Path $env:USERPROFILE "ShaftAnalyser\shaft-analyser.exe"
+          & $sa version
+      - name: Its own launcher updates itself to the latest release, three tries (as the client's tried three times)
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:USERPROFILE "ShaftAnalyser"
+          $sa = Join-Path $root "shaft-analyser.exe"
+          $latest = (Invoke-WebRequest -Uri https://github.com/Saif0089/shaft-analyser-releases/releases/latest -MaximumRedirection 0 -SkipHttpErrorCheck).Headers.Location
+          "latest: $latest"
+          for ($i = 1; $i -le 3; $i++) {
+            "---- try $i"
+            $out = & $sa update 2>&1 | Out-String
+            $out
+            "exit $LASTEXITCODE"
+            $st = Join-Path $root "updates\staged"
+            if (Test-Path $st) {
+              "updates\staged after try ${i}: $((Get-ChildItem -Recurse -File $st | Measure-Object).Count) files"
+              $t = Join-Path $st "app\backend\src\shaft\audit\track.py"
+              if (Test-Path $t) { Get-Item $t -Force | Format-List FullName, Length, Attributes; icacls $t }
+            }
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 20
+          }
+          "installed now: $((& $sa version) -join ' ')"
+          Get-ChildItem $root -Directory | Select-Object Name | Format-Table -HideTableHeaders
+      - name: What Defender saw
+        if: always()
+        shell: pwsh
+        run: |
+          try { Get-MpThreatDetection | Format-List } catch { "Get-MpThreatDetection: $_" }
+          try { Get-MpThreat | Format-List } catch { "Get-MpThreat: $_" }
+          try {
+            Get-WinEvent -LogName "Microsoft-Windows-Windows Defender/Operational" -MaxEvents 60 -ErrorAction Stop |
+              Where-Object { $_.Id -in 1006,1007,1008,1015,1116,1117,1118,1119,1121,1122,1123,1124,1125,1126,1127,1128,5007 } |
+              Select-Object TimeCreated, Id, Message | Format-List
+          } catch { "Defender log: $_" }
