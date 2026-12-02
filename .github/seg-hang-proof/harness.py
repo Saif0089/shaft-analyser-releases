@@ -467,7 +467,8 @@ def write_summary_md(s: dict) -> str:
     g = lambda v: f"{v / GB:.2f}" if isinstance(v, (int, float)) and v is not None else "-"
     pk = s.get("memory", {}).get("peaks", {})
     rows = [
-        f"### {s['leg']} ({s['ref']} on {s['os']}, workers {s['workers'] or 'default'}, hold {s['hold_s']} s)",
+        f"### {s['leg']} ({s['ref']} on {s['os']}, workers {s['workers'] or 'default'}, hold {s['hold_s']} s"
+        + (f", rig_frac {s['rig_frac']}" if s.get("rig_frac") else "") + ")",
         "",
         f"**Outcome: {s['outcome']}**" + (f" at {s['hang']['stage']} {s['hang']['pct']}% ({s['hang']['message']})"
                                          if s.get("hang") else "") + (f": {s.get('error')}" if s.get("error") else ""),
@@ -508,6 +509,8 @@ def main() -> int:
     ap.add_argument("--density", type=float, default=9000.0)
     ap.add_argument("--workers", type=int, default=0)
     ap.add_argument("--hold-s", type=float, default=0.0)
+    ap.add_argument("--rig-frac", type=float, default=0.0, help="memory probe: inflate.py marks this share of points as "
+                    "equipment copies after the correction check (0: the scan as the app made it)")
     ap.add_argument("--hang-min", type=float, default=20.0)
     ap.add_argument("--stall-min", type=float, default=10.0)
     ap.add_argument("--deadline-min", type=float, default=300.0)
@@ -532,7 +535,7 @@ def main() -> int:
     vm, sw = psutil.virtual_memory(), psutil.swap_memory()
     ct, cl = commit()
     s: dict = {"leg": a.leg, "ref": a.ref, "os": f"{platform.system()} {platform.release()} ({platform.version()})",
-               "platform": sys.platform, "cpus": os.cpu_count(), "workers": a.workers, "hold_s": a.hold_s,
+               "platform": sys.platform, "cpus": os.cpu_count(), "workers": a.workers, "hold_s": a.hold_s, "rig_frac": a.rig_frac,
                "depth_m": a.depth, "density": a.density, "hang_min": a.hang_min, "stall_min": a.stall_min,
                "ram_total": vm.total, "swap_total": sw.total, "commit_limit_start": cl, "commit_start": ct,
                "work": str(work), "work_free_start": psutil.disk_usage(str(work)).free, "outcome": "error",
@@ -601,6 +604,15 @@ def main() -> int:
             say(f"correction check: {qc}")
             if qc == "RED":
                 raise StageFailed("correction check RED on the synthetic shaft: segmentation not started")
+            if a.rig_frac > 0:
+                r = subprocess.run([uv, "run", "--frozen", "--no-dev", "python", str(proof / "inflate.py"), str(scan_dir),
+                                    str(a.rig_frac)], cwd=src, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=1800)
+                line = next((x for x in r.stdout.splitlines() if x.startswith("INFLATE ")), None)
+                if line is None:
+                    raise RuntimeError(f"inflate.py failed: {(r.stdout + r.stderr)[-2000:]}")
+                s["inflate"] = json.loads(line[8:])
+                say(f"memory probe: rig_points.npz written: {s['inflate']}")
             before = snapshot(scan_dir)
             if a.hold_s > 0:
                 flag.write_text("hold\n", encoding="utf-8")

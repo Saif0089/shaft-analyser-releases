@@ -5,16 +5,19 @@ name: seg-hang-proof
 # tree and the system's memory every 2 s, records each stage's time, calls a stage whose progress has not moved for
 # hang_min minutes a hang (py-spy dumps, the app's own stall stack from its log), and digests segmentation's outputs.
 # The last job compares the legs: inputs, times, memory, outcome, and every output file equal or not.
-# A leg is REF@OS[@WORKERS[@HOLD_S]]: OS windows | linux (or a runner label); WORKERS 0 = the app's default (half the
-# cores); HOLD_S > 0: from segmentation on, every new worker process waits that long before it reads its start data
-# (.github/seg-hang-proof/hold/sitecustomize.py), as security software holding new processes would make it.
+# A leg is REF@OS[@WORKERS[@HOLD_S[@DEPTH_M[@RIG_FRAC]]]]: OS windows | linux (or a runner label); WORKERS 0 = the app's
+# default (half the cores); HOLD_S > 0: from segmentation on, every new worker process waits that long before it reads its
+# start data (.github/seg-hang-proof/hold/sitecustomize.py), as security software holding new processes would make it;
+# DEPTH_M: this leg's shaft depth (empty: depth_m); RIG_FRAC > 0: a memory probe, not the app's own data path - after the
+# correction check inflate.py marks that share of the points as equipment copies (rig_points.npz), so that segmentation's
+# pool workers get start data the size a mobile scan with equipment copies gives them.
 # A push to this branch runs nothing but the plan job (it only registers the workflow).
 on:
   push:
     branches: [proof/win-seg-hang]
   workflow_dispatch:
     inputs:
-      legs: { description: "space separated REF@OS[@WORKERS[@HOLD_S]]", default: "v0.3.19@windows v0.3.20@windows v0.3.20@linux" }
+      legs: { description: "space separated REF@OS[@WORKERS[@HOLD_S[@DEPTH_M[@RIG_FRAC]]]]", default: "v0.3.19@windows v0.3.20@windows v0.3.20@linux" }
       depth_m: { description: "synthetic shaft depth, m", default: "120" }
       density: { description: "points per m2 of surface", default: "9000" }
       hang_min: { description: "a stage whose progress has not moved for this long is a hang", default: "20" }
@@ -48,16 +51,19 @@ jobs:
           import json, os
           legs, names = [], set()
           for tok in os.environ.get("LEGS", "").split():
-              parts = tok.split("@") + ["", "", ""]
+              parts = tok.split("@") + ["", "", "", "", ""]
               ref, osn = parts[0], parts[1] or "windows"
               workers, hold = int(parts[2] or 0), int(parts[3] or 0)
+              depth, rig = parts[4], parts[5] or "0"
+              float(depth or 0), float(rig)
               runner = {"windows": "windows-latest", "linux": "ubuntu-latest"}.get(osn, osn)
-              name = f"{ref}-{osn}-w{workers or 'def'}" + (f"-hold{hold}" if hold else "")
+              name = (f"{ref}-{osn}-w{workers or 'def'}" + (f"-hold{hold}" if hold else "") + (f"-d{depth}" if depth else "")
+                      + (f"-rig{rig}" if float(rig) else ""))
               base, i = name, 2
               while name in names:
                   name, i = f"{base}-{i}", i + 1
               names.add(name)
-              legs.append({"ref": ref, "os": runner, "workers": workers, "hold": hold, "name": name})
+              legs.append({"ref": ref, "os": runner, "workers": workers, "hold": hold, "depth": depth, "rig": rig, "name": name})
           print(json.dumps(legs, indent=1))
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"legs={json.dumps(legs)}\n")
@@ -120,7 +126,7 @@ jobs:
         shell: bash
         timeout-minutes: 318
         env:
-          DEPTH: ${{ inputs.depth_m }}
+          DEPTH: ${{ matrix.depth || inputs.depth_m }}
           DENSITY: ${{ inputs.density }}
           HANG: ${{ inputs.hang_min }}
           STALL: ${{ inputs.stall_min }}
@@ -129,7 +135,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then WORK="D:/proof C:/proof"; else WORK="/mnt/proof $HOME/proof"; fi
           python proof/.github/seg-hang-proof/harness.py --src src/backend --proof proof/.github/seg-hang-proof \
             --work $WORK --out "out/${{ matrix.name }}" --leg "${{ matrix.name }}" --ref "${{ matrix.ref }}" \
-            --depth "$DEPTH" --density "$DENSITY" --workers "${{ matrix.workers }}" --hold-s "${{ matrix.hold }}" \
+            --depth "$DEPTH" --density "$DENSITY" --workers "${{ matrix.workers }}" --hold-s "${{ matrix.hold }}" --rig-frac "${{ matrix.rig }}" \
             --hang-min "$HANG" --stall-min "$STALL" --deadline-min "$DEADLINE"
       - uses: actions/upload-artifact@v4
         if: always()
