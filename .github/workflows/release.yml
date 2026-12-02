@@ -92,9 +92,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        # Windows runs its backend tests in two halves at once (by test file, each half on the runner's four cores):
+        # about 8 minutes, where one runner took 29 on its own. shard 0: the whole suite on that runner.
+        include:
+          - { os: ubuntu-latest, shard: 0 }
+          - { os: windows-latest, shard: 1 }
+          - { os: windows-latest, shard: 2 }
+          - { os: macos-15, shard: 0 }
+    name: test (${{ matrix.os }}${{ matrix.shard != 0 && format(', half {0} of 2', matrix.shard) || '' }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60   # the M4-complete line carries about 4,000 backend tests: Windows ran 29 min before the launcher tests
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -111,9 +118,36 @@ jobs:
         # tools' Server class starts and stops) never answers on 127.0.0.1 (release run 41106476241, 30 Oct). Those five
         # tests check the test tools, not the app; they run here on Linux, and the packaged app's own server runs on
         # macos-15 in verify, update-e2e and the scenarios.
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           uv sync --python 3.12 --frozen
-          if [ "$RUNNER_OS" = macOS ]; then
+          if [ "$SHARD" != 0 ]; then
+            # this runner's half of the test files (balanced by test count and the slow-test list); loadgroup keeps the
+            # modules that must not share a process (tests/conftest.py SERIAL_MODULES) together in one worker
+            files=$(uv run python - "$SHARD" 2 <<'PY'
+          import pathlib, re, sys
+          k, n = int(sys.argv[1]), int(sys.argv[2])
+          root = pathlib.Path("tests")
+          slow = {}
+          for line in (root / "slow_tests.txt").read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if line and not line.startswith("#"):
+                  mod = line.split("::")[0]
+                  slow[mod] = slow.get(mod, 0) + (9 if "::" in line else 230)
+          weight = {}
+          for f in sorted(root.glob("test_*.py")):
+              text = f.read_text(encoding="utf-8", errors="replace")
+              weight[f.as_posix()] = len(re.findall(r"^\s*(?:async\s+)?def test_", text, re.M)) + slow.get(f.as_posix(), 0)
+          bins = [[0, []] for _ in range(n)]
+          for f in sorted(weight, key=lambda f: (-weight[f], f)):
+              b = min(bins, key=lambda b: b[0]); b[0] += weight[f]; b[1].append(f)
+          print(" ".join(sorted(bins[k - 1][1])))
+          PY
+            )
+            echo "half $SHARD of 2: $(echo $files | wc -w) test files"
+            uv run pytest $files -q -n auto --dist loadgroup -p no:cacheprovider
+          elif [ "$RUNNER_OS" = macOS ]; then
             uv run pytest -q \
               --deselect tests/test_m7_driver.py::test_stop_forces_a_server_that_waits_on_its_connections \
               --deselect tests/test_m7_driver.py::test_stop_kills_a_server_that_ignores_every_signal \
@@ -124,6 +158,7 @@ jobs:
             uv run pytest -q
           fi
       - name: Launcher tests
+        if: ${{ matrix.shard != 2 }}   # once on Windows, with the first half
         working-directory: launcher
         # CI is set on purpose: the Windows tests that change the registry, PATH and shortcuts (install.ps1, the
         # Known Folders search, app-* folders) skip without it, as do the real-Windows proofs (a console window of
