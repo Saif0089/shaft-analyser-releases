@@ -547,6 +547,21 @@ def write_summary_md(s: dict) -> str:
     return "\n".join(rows) + "\n"
 
 
+def defender_state() -> dict | None:
+    """Windows Defender's state as the run starts (real-time protection, exclusions); None elsewhere."""
+    if not WIN:
+        return None
+    cmd = ("$s = Get-MpComputerStatus; $p = Get-MpPreference; [pscustomobject]@{RealTimeProtectionEnabled="
+           "$s.RealTimeProtectionEnabled; AntivirusEnabled=$s.AntivirusEnabled; AMServiceEnabled=$s.AMServiceEnabled; "
+           "BehaviorMonitorEnabled=$s.BehaviorMonitorEnabled; DisableRealtimeMonitoring=$p.DisableRealtimeMonitoring; "
+           "ExclusionPath=($p.ExclusionPath -join ';'); ExclusionProcess=($p.ExclusionProcess -join ';')} | ConvertTo-Json")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=120)
+        return json.loads(r.stdout) if r.stdout.strip() else {"error": r.stderr[-500:]}
+    except Exception as e:                              # noqa: BLE001
+        return {"error": repr(e)}
+
+
 def run_one(a, r: dict, laz: Path, gen: dict, work: Path, out: Path, proof: Path, deadline: float, port: int) -> dict:
     """One run of the app's server on the scan: its summary (also written to out/summary.json)."""
     src = Path(r["src"]).resolve()
@@ -564,6 +579,9 @@ def run_one(a, r: dict, laz: Path, gen: dict, work: Path, out: Path, proof: Path
                "runs_in_job": r["of"], **{k: gen.get(k) for k in ("points", "gen_seconds", "laz_bytes", "laz_sha256",
                                                                   "truth_sha256")}}
     s["stage_times"]["gen"] = gen.get("stage")
+    s["label"] = r.get("label") or r["ref"]
+    s["defender"] = defender_state()
+    say(f"Defender: {s['defender']}")
     say(f"===== run {r['index']} of {r['of']}: {r['name']} ({r['ref']}, workers {r['workers'] or 'default'}, "
         f"hold {r['hold']:g} s, rig_frac {r['rig']:g}) =====")
     sampler = Sampler(out / "samples.csv")

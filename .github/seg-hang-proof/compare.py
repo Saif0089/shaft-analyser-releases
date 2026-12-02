@@ -174,7 +174,11 @@ def main() -> int:
     root = Path(sys.argv[1])
     legs = []
     for f in sorted(root.rglob("summary.json")):
+        if {"kept", "canonical", "canonical-upstream", "logs"} & set(f.relative_to(root).parts):
+            continue                                     # the app's own labels/summary.json, kept for the diff
         s = json.loads(f.read_text(encoding="utf-8"))
+        if "leg" not in s:
+            continue
         s["_dir"] = f.parent
         dj = f.parent / "digests.json"
         s["_digests"] = json.loads(dj.read_text(encoding="utf-8")) if dj.exists() else {}
@@ -198,7 +202,7 @@ def main() -> int:
             out += f" at {s['hang'].get('stage')} {s['hang'].get('pct')}% ({s['hang'].get('message')})"
         elif s.get("error"):
             out += f": {s['error'][:80]}"
-        lines.append(f"| {s['leg']} | {s.get('ref')} | {s.get('platform')} | {s.get('workers') or 'default'} | "
+        lines.append(f"| {s['leg']} | {s.get('label') or s.get('ref')} | {s.get('platform')} | {s.get('workers') or 'default'} | "
                      f"{s.get('hold_s') or 0:g} | {s.get('points', 0):,} | {str(s.get('laz_sha256'))[:12]} | "
                      + " | ".join(st) + " | "
                      + " | ".join(g((pk.get(k) or {}).get("value")) for k in ("tree_ws", "tree_private", "sys_used",
@@ -216,6 +220,8 @@ def main() -> int:
     lines.append("")
     for s in legs:
         extra = [f"CPU {s.get('cpu_model', '?')}"]
+        if isinstance(s.get("defender"), dict):
+            extra.append(f"Defender real-time {s['defender'].get('RealTimeProtectionEnabled')}")
         if s.get("hold"):
             extra.append(f"hold fired: {s['hold']}")
         if s.get("pool_warnings"):

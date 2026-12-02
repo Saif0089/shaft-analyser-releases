@@ -11,6 +11,8 @@ name: seg-hang-proof
 # DEPTH_M: this leg's shaft depth (empty: depth_m); RIG_FRAC > 0: a memory probe, not the app's own data path - after the
 # correction check inflate.py marks that share of the points as equipment copies (rig_points.npz), so that segmentation's
 # pool workers get start data the size a mobile scan with equipment copies gives them.
+# A seventh field DEFENDER = on turns Windows Defender's real-time protection on for the leg's runner (it is off on
+# GitHub's images; every Windows leg records its state). REF may be LABEL=REF (a commit's full SHA under a short name).
 # Runs joined by + make one leg: they run in turn on the same runner, on one generated scan (same OS and depth; refs and
 # the rest may differ), so that their results can be compared on identical hardware.
 # A push to this branch runs nothing but the plan job (it only registers the workflow).
@@ -55,22 +57,29 @@ jobs:
           for li, tok in enumerate(os.environ.get("LEGS", "").split(), 1):
               runs = []
               for sub in tok.split("+"):
-                  parts = sub.split("@") + ["", "", "", "", ""]
+                  parts = sub.split("@") + ["", "", "", "", "", ""]
                   ref, osn = parts[0], parts[1] or "windows"
+                  label, ref = ref.split("=", 1) if "=" in ref else (ref, ref)
                   workers, hold = int(parts[2] or 0), int(parts[3] or 0)
                   depth, rig = parts[4], parts[5] or "0"
                   float(depth or 0), float(rig)
-                  runs.append({"ref": ref, "osn": osn, "workers": workers, "hold": hold, "depth": depth, "rig": rig})
+                  defender = parts[6]
+                  if defender not in ("", "on", "off"):
+                      raise SystemExit(f"{sub}: DEFENDER is on or off")
+                  runs.append({"ref": ref, "label": label, "osn": osn, "workers": workers, "hold": hold, "depth": depth,
+                               "rig": rig, "defender": defender})
               osn, depth = runs[0]["osn"], runs[0]["depth"]
+              defender_on = any(r["defender"] == "on" for r in runs)
               if any(r["osn"] != osn or r["depth"] != depth for r in runs):
                   raise SystemExit(f"{tok}: the runs of one leg share its runner and its scan (same OS and depth)")
               for k, r in enumerate(runs, 1):
-                  r["name"] = ((f"seq{li}.{k}-" if len(runs) > 1 else "") + f"{r['ref']}-{osn}-w{r['workers'] or 'def'}"
+                  r["name"] = ((f"seq{li}.{k}-" if len(runs) > 1 else "") + f"{r['label']}-{osn}-w{r['workers'] or 'def'}"
                                + (f"-hold{r['hold']}" if r["hold"] else "") + (f"-d{depth}" if depth else "")
-                               + (f"-rig{r['rig']}" if float(r["rig"]) else ""))
+                               + (f"-rig{r['rig']}" if float(r["rig"]) else "") + ("-defender-on" if defender_on else ""))
                   r["src"] = f"src-{r['ref']}/backend"
-                  del r["osn"], r["depth"]
-              name = runs[0]["name"] if len(runs) == 1 else f"seq{li}-{osn}" + (f"-d{depth}" if depth else "")
+                  del r["osn"], r["depth"], r["defender"]
+              name = runs[0]["name"] if len(runs) == 1 else (f"seq{li}-{osn}" + (f"-d{depth}" if depth else "")
+                                                             + ("-defender-on" if defender_on else ""))
               base, i = name, 2
               while name in names:
                   name, i = f"{base}-{i}", i + 1
@@ -78,7 +87,7 @@ jobs:
               runner = {"windows": "windows-latest", "linux": "ubuntu-latest"}.get(osn, osn)
               refs = list(dict.fromkeys(r["ref"] for r in runs))
               legs.append({"name": name, "os": runner, "depth": depth, "refs": " ".join(refs), "first_ref": refs[0],
-                           "runs": json.dumps(runs)})
+                           "runs": json.dumps(runs), "defender": "on" if defender_on else ""})
           print(json.dumps(legs, indent=1))
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"legs={json.dumps(legs)}\n")
@@ -113,6 +122,21 @@ jobs:
           Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage | Format-List
           Get-CimInstance Win32_PageFileSetting | Select-Object Name, InitialSize, MaximumSize | Format-List
           try { Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled | Format-List } catch { "Defender status: $_" }
+      - name: Defender real-time protection on (this leg asks for it)
+        if: runner.os == 'Windows' && matrix.defender == 'on'
+        shell: pwsh
+        run: |
+          $p = Get-MpPreference
+          "before: DisableRealtimeMonitoring=$($p.DisableRealtimeMonitoring) ExclusionPath=$($p.ExclusionPath -join ';') ExclusionProcess=$($p.ExclusionProcess -join ';') ExclusionExtension=$($p.ExclusionExtension -join ';')"
+          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
+          if ($p.ExclusionExtension) { Remove-MpPreference -ExclusionExtension $p.ExclusionExtension }
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Start-Sleep -Seconds 10
+          $p = Get-MpPreference
+          "after: DisableRealtimeMonitoring=$($p.DisableRealtimeMonitoring) ExclusionPath=$($p.ExclusionPath -join ';') ExclusionProcess=$($p.ExclusionProcess -join ';')"
+          Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled, IsTamperProtected | Format-List
+          if (-not (Get-MpComputerStatus).RealTimeProtectionEnabled) { "real-time protection could not be turned on"; exit 1 }
       - uses: actions/checkout@v4
         with: { sparse-checkout: .github/seg-hang-proof, path: proof, persist-credentials: false }
       - uses: actions/checkout@v4
